@@ -45,6 +45,10 @@ function portal() {
     pUpload: null, pDateCol: '', pUploading: false, pCreating: false, pTesting: false, pTestPhone: '',
     pForm: {}, pRendered: {}, pPreviewKind: 'message', pRenderTimer: null, pPoller: null,
     pEdit: null, pDayFilter: '',
+    pToday: null, pJob: null, pJobHidden: false, pJobPoller: null,
+    bulkLabels: { sent: '✅ Bhej diya', catchup: '✅ Maazrat + pichla aur aaj ka kaam', already: '☑️ Pehle mil chuka',
+                  blocked: '⛔ Blocklist – nahi bheja', failed: '❌ Failed', nothing: '— Aaj koi kaam nahi',
+                  not_ready: '— Aaj ka plan abhi nahi gaya' },
     dayStatusLabels: { pending: 'Pending', sent: 'Sent', failed: 'Failed', skipped: 'Skipped', missed: 'Missed' },
     previewKinds: [['message', '☀️ Subah'], ['reminder', '🌙 Raat'], ['catchup', '🙏 Maazrat']],
     dayFilters: [['', 'all'], ['upcoming', 'upcoming'], ['sent', 'sent'], ['problems', 'failed / missed'], ['skipped', 'skipped']],
@@ -286,6 +290,46 @@ function portal() {
     },
     async loadPlans() {
       try { this.plans = await api('/api/planner/plans'); } catch (e) { this.toast(e.message, 'error'); }
+      this.loadToday();
+    },
+    async loadToday() {
+      try {
+        this.pToday = await api('/api/planner/today');
+        if (this.pToday.job) { this.pJob = this.pToday.job; if (this.pJob.running) this.pollJob(); }
+      } catch (e) { this.toast(e.message, 'error'); }
+    },
+    pJobRunning() { return !!this.pJob?.running; },
+    bulkEstimate(n) {
+      const s = this.settings, avg = ((s.min_delay_sec || 8) + (s.max_delay_sec || 15)) / 2;
+      const sec = Math.max(0, (n || 0) - 1) * avg + (n || 0) * 2;
+      return sec < 90 ? `${Math.ceil(sec)} sec` : `${Math.ceil(sec / 60)} min`;
+    },
+    async sendAll(kind) {
+      const n = kind === 'reminder' ? this.pToday.reminder_ready : this.pToday.morning_due;
+      const what = kind === 'reminder' ? 'aaj raat ka reminder' : 'aaj ka study plan';
+      if (!confirm(`${n} students ko ${what} abhi bhejein?\nAndazan waqt: ${this.bulkEstimate(n)}. Is dauran portal band na karein.`)) return;
+      try {
+        this.pJob = await api(`/api/planner/send-all?kind=${kind}`, { method: 'POST' });
+        this.pJobHidden = false;
+        this.pollJob();
+      } catch (e) { this.toast(e.message, 'error'); }
+    },
+    pollJob() {
+      clearInterval(this.pJobPoller);
+      this.pJobPoller = setInterval(async () => {
+        try { this.pJob = await api('/api/planner/send-all'); } catch (e) { return; }
+        if (!this.pJob.running) {
+          clearInterval(this.pJobPoller);
+          this.toast(`Mukammal: ${this.pJob.sent} ko bhej diya` + (this.pJob.failed ? `, ${this.pJob.failed} failed` : ''),
+                     this.pJob.failed || this.pJob.error ? 'error' : 'info');
+          this.loadPlans();
+          if (this.plan) this.refreshPlan();
+        }
+      }, 1500);
+    },
+    async stopAll() {
+      try { this.pJob = await api('/api/planner/send-all/stop', { method: 'POST' }); this.toast('Rok raha hoon…'); }
+      catch (e) { this.toast(e.message, 'error'); }
     },
     openNewPlan() {
       this.closePlan();
@@ -445,6 +489,7 @@ function portal() {
     },
     nextLabel(n) {
       if (!n) return '';
+      if (this.settings.planner_auto_send === false) return 'Automatic band hai – 📤 button se bhejein';
       const what = { morning: 'subah ka plan', reminder: 'raat ka reminder', catchup: 'maazrat + pichla aur aaj ka kaam' }[n.kind];
       const when = n.due ? 'abhi (agle 1 minute mein)' : (n.today ? 'Aaj ' : n.tomorrow ? 'Kal ' : this.fmtDay(n.date) + ' ') + n.time;
       return `${when} · ${what}`;

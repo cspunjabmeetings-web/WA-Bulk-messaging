@@ -55,6 +55,8 @@ class PlannerScheduler:
         self._locks: dict[int, asyncio.Lock] = {}
         self._backoff: dict[int, datetime] = {}   # plan_id -> do not try before (UTC)
         self.last_tick: datetime | None = None
+        self.job: dict | None = None             # the "send to everyone now" button run
+        self._job_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> None:
@@ -100,6 +102,8 @@ class PlannerScheduler:
                                        .order_by(StudyPlan.id)))
         if not plan_ids:
             return
+        if not cfg.planner_auto_send:
+            return  # automatic sending is off: plans go out only with the "send to all" button
         if not cfg.api_key and not settings.wasender_mock:
             return  # nothing can be sent without an API key; days stay pending and go out later
 
@@ -114,7 +118,7 @@ class PlannerScheduler:
                 if client is None:
                     client = make_client(cfg.api_key)
                 async with self.lock(pid):
-                    sent = await self._process_plan(client, pid, cfg.max_retries)
+                    sent = (await self._process_plan(client, pid, cfg.max_retries))["sent"]
                     self._complete_if_done(pid)
                 if sent:
                     lo, hi = sorted((cfg.min_delay_sec, cfg.max_delay_sec))
@@ -129,22 +133,42 @@ class PlannerScheduler:
         except asyncio.TimeoutError:
             pass
 
-    async def _process_plan(self, client: WasenderClient, plan_id: int, max_retries: int) -> int:
-        """Send whatever is due for one plan. Returns how many messages went out."""
+    async def _process_plan(self, client: WasenderClient, plan_id: int, max_retries: int,
+                            force: str | None = None) -> dict:
+        """Send whatever is due for one plan.
+
+        force=None       normal scheduler run: respects send_time / reminder_time
+        force="morning"  button: send the due morning message (with catch-up) now, whatever the time
+        force="reminder" button: send today's reminder now (morning must have gone out already)
+
+        Returns {"sent": n, "morning": outcome, "reminder": outcome, "error": text}.
+        Outcomes: sent, catchup, failed, blocked, already, nothing, not_ready (or None = not looked at).
+        """
         now = planner.local_now()
         today = now.date()
+        out: dict = {"sent": 0, "morning": None, "reminder": None, "error": None}
         with session_scope() as db:
             plan = db.get(StudyPlan, plan_id)
             if not plan or plan.status != PlanStatus.ACTIVE.value:
-                return 0
+                return out
             p = _PlanInfo(plan)
             due = list(db.scalars(select(PlanDay).where(PlanDay.plan_id == plan_id, PlanDay.status == PENDING,
                                                         PlanDay.day <= today).order_by(PlanDay.day)))
             blocked = blocklist.is_blocked(db, plan.phone)
+            todays_row = db.scalars(select(PlanDay).where(PlanDay.plan_id == plan_id, PlanDay.day == today)).first()
 
         sent = 0
+        if force == "morning" and not due:
+            if blocked:
+                out["morning"] = "blocked"
+            elif todays_row and todays_row.status == SENT:
+                out["morning"] = "already"
+            elif todays_row and todays_row.status == FAILED:
+                out["morning"], out["error"] = "failed", todays_row.error   # "Abhi bhejo" in the plan retries it
+            else:
+                out["morning"] = "nothing"
         # ---------------- morning message (with catch-up)
-        if due and now.time() >= planner.parse_hhmm(p.send_time):
+        if due and force != "reminder" and (force == "morning" or now.time() >= planner.parse_hhmm(p.send_time)):
             missed = [d for d in due if d.day < today]
             todays = next((d for d in due if d.day == today), None)
             too_old = missed[:-MAX_CATCHUP_DAYS] if len(missed) > MAX_CATCHUP_DAYS else []
@@ -156,22 +180,42 @@ class PlannerScheduler:
             if blocked:
                 self._set_days([d.id for d in batch], status=SKIPPED, reminder_status=SKIPPED,
                                error="Number blocklist mein hai – nahi bheja")
-            elif batch:
+                out["morning"] = "blocked"
+            elif not batch:
+                out["morning"] = "nothing"   # only days older than the catch-up window were due
+            else:
                 if missed:
                     text = planner.render_catchup(p.catchup_template, p.name,
                                                   [(d.day, d.rows) for d in missed],
                                                   (todays.day, todays.rows) if todays else None, p.columns)
                 else:
                     text = planner.render_day(p.message_template, p.name, todays.day, todays.rows, p.columns)
-                ok = await self._send_and_record(client, p, batch, text, max_retries, late_ids={d.id for d in missed})
+                ok, error = await self._send_and_record(client, p, batch, text, max_retries,
+                                                        late_ids={d.id for d in missed})
                 sent += ok
+                out["morning"] = ("catchup" if missed else "sent") if ok else "failed"
+                out["error"] = error
+
+        if force == "morning":
+            out["sent"] = sent
+            return out
 
         # ---------------- night reminder
         with session_scope() as db:
             todays = db.scalars(select(PlanDay).where(PlanDay.plan_id == plan_id, PlanDay.day == today)).first()
+        if force == "reminder":
+            if not todays:
+                out["reminder"] = "nothing"
+            elif todays.reminder_status == SENT:
+                out["reminder"] = "already"
+            elif blocked:
+                out["reminder"] = "blocked"
+            elif todays.status != SENT or todays.reminder_status != PENDING:
+                out["reminder"] = "not_ready"   # today's plan has not gone out (or reminder skipped)
         if (todays and todays.status == SENT and todays.reminder_status == PENDING and not blocked
-                and now.time() >= planner.parse_hhmm(p.reminder_time)
-                and utcnow() - (_as_utc(todays.sent_at) or utcnow()) >= REMINDER_GAP):
+                and (force == "reminder"
+                     or (force is None and now.time() >= planner.parse_hhmm(p.reminder_time)
+                         and utcnow() - (_as_utc(todays.sent_at) or utcnow()) >= REMINDER_GAP))):
             if sent:
                 await self._sleep(random.uniform(3, 6))
             text = planner.render_reminder(p.reminder_template, p.name, todays.day, todays.rows, p.columns)
@@ -180,17 +224,21 @@ class PlannerScheduler:
                 self._set_days([todays.id], reminder_status=SENT, reminder_sent_at=utcnow(), reminder_error=None)
                 self._plan_error(plan_id, None)
                 sent += 1
+                out["reminder"] = "sent"
                 log.info("Plan %s (%s): reminder sent for %s", plan_id, p.name, today)
             except WasenderError as exc:
                 self._on_error(plan_id, exc)
+                out["reminder"], out["error"] = "failed", exc.message
+                out["auth_error"] = exc.is_auth_error
                 if not exc.is_auth_error and not exc.is_retryable:
                     self._set_days([todays.id], reminder_status=FAILED, reminder_error=exc.message)
                 else:
                     self._set_days([todays.id], reminder_error=exc.message)
-        return sent
+        out["sent"] = sent
+        return out
 
     async def _send_and_record(self, client: WasenderClient, p: "_PlanInfo", batch: list[PlanDay], text: str,
-                               max_retries: int, late_ids: set[int]) -> int:
+                               max_retries: int, late_ids: set[int]) -> tuple[int, str | None]:
         ids = [d.id for d in batch]
         try:
             msg_id = await deliver(client, p.phone, text)
@@ -198,7 +246,7 @@ class PlannerScheduler:
             self._on_error(p.id, exc)
             if exc.is_auth_error:
                 self._set_days(ids, error=exc.message)  # stays pending; goes out once the session is back
-                return 0
+                return 0, f"WhatsApp session / API key: {exc.message}"
             with session_scope() as db:
                 for d in db.scalars(select(PlanDay).where(PlanDay.id.in_(ids))):
                     d.attempts += 1
@@ -207,7 +255,7 @@ class PlannerScheduler:
                         d.status = FAILED
                         d.reminder_status = SKIPPED
             log.warning("Plan %s (%s): send failed: %s", p.id, p.name, exc.message)
-            return 0
+            return 0, exc.message
         now = utcnow()
         with session_scope() as db:
             for d in db.scalars(select(PlanDay).where(PlanDay.id.in_(ids))):
@@ -218,7 +266,7 @@ class PlannerScheduler:
                     d.reminder_status = SKIPPED  # that evening is over
         self._plan_error(p.id, None)
         log.info("Plan %s (%s): sent %s day(s)%s", p.id, p.name, len(ids), " with catch-up" if late_ids else "")
-        return 1
+        return 1, None
 
     # ------------------------------------------------------------- helpers
     def _on_error(self, plan_id: int, exc: WasenderError) -> None:
@@ -249,6 +297,71 @@ class PlannerScheduler:
             if plan and open_days is None and plan.status == PlanStatus.ACTIVE.value:
                 plan.status = PlanStatus.COMPLETED.value
                 log.info("Plan %s (%s) completed", plan_id, plan.student_name)
+
+    # ------------------------------------------------------------- "send to everyone now" button
+    def job_running(self) -> bool:
+        return bool(self._job_task and not self._job_task.done())
+
+    def start_bulk(self, kind: str) -> dict:
+        """Start sending today's plan (kind="morning") or tonight's reminder (kind="reminder")
+        to every active student, now. Runs in the background; progress is in self.job."""
+        if self.job_running():
+            raise RuntimeError("Pehle wala bhejna abhi chal raha hai.")
+        with session_scope() as db:
+            plans = [(p.id, p.student_name, p.phone) for p in db.scalars(
+                select(StudyPlan).where(StudyPlan.status == PlanStatus.ACTIVE.value).order_by(StudyPlan.id))]
+        self.job = {"kind": kind, "running": True, "stop": False, "total": len(plans), "done": 0,
+                    "sent": 0, "failed": 0, "current": None, "results": [], "error": None,
+                    "started_at": planner.local_now().isoformat(timespec="seconds"), "finished_at": None}
+        self._job_task = asyncio.create_task(self._run_bulk(kind, plans), name=f"planner-bulk-{kind}")
+        return self.job
+
+    def stop_bulk(self) -> None:
+        if self.job and self.job_running():
+            self.job["stop"] = True
+
+    async def _run_bulk(self, kind: str, plans: list[tuple[int, str, str]]) -> None:
+        job = self.job
+        client: WasenderClient | None = None
+        try:
+            with session_scope() as db:
+                cfg = settings_store.load(db)
+            client = make_client(cfg.api_key)
+            for i, (pid, name, phone) in enumerate(plans):
+                if job["stop"] or self._stop.is_set():
+                    job["error"] = "Aap ne rok diya."
+                    break
+                job["current"] = name
+                self.clear_backoff(pid)
+                async with self.lock(pid):
+                    out = await self._process_plan(client, pid, cfg.max_retries, force=kind)
+                    self._complete_if_done(pid)
+                result = out.get(kind) or "nothing"
+                job["results"].append({"plan_id": pid, "name": name, "phone": phone,
+                                       "result": result, "error": out.get("error")})
+                job["done"] += 1
+                job["sent"] += result in ("sent", "catchup")
+                job["failed"] += result == "failed"
+                if out.get("auth_error") or (out.get("error") or "").startswith("WhatsApp session"):
+                    job["error"] = ("WhatsApp session disconnect hai ya API key ghalat hai. Settings mein "
+                                    "'Test connection' karein, phir dobara button dabayein.")
+                    break
+                if out["sent"] and i < len(plans) - 1:
+                    lo, hi = sorted((cfg.min_delay_sec, cfg.max_delay_sec))
+                    end = asyncio.get_running_loop().time() + random.uniform(lo, hi)
+                    while not job["stop"] and asyncio.get_running_loop().time() < end:
+                        await asyncio.sleep(0.5)
+        except WasenderError as exc:
+            job["error"] = exc.message
+        except Exception as exc:  # show it in the UI instead of failing silently
+            log.exception("Bulk planner send crashed")
+            job["error"] = f"Unexpected error: {exc}"
+        finally:
+            if client is not None:
+                await client.close()
+            job["running"], job["current"] = False, None
+            job["finished_at"] = planner.local_now().isoformat(timespec="seconds")
+            log.info("Bulk %s: %s sent, %s failed of %s", kind, job["sent"], job["failed"], job["total"])
 
     # ------------------------------------------------------------- manual send (from the UI)
     async def send_now(self, day_id: int, kind: str) -> dict:

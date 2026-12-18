@@ -91,7 +91,8 @@ Day status values (used for both `status` and `reminder_status`):
 The loop runs every **30 s**. Per tick:
 
 1. Every `pending` reminder of a date before today becomes `missed`. Reminders are never sent late.
-2. If there is no API key and mock mode is off, nothing is sent and days stay pending.
+2. If Settings `planner_auto_send` is off, nothing is sent (only the "send to everyone" buttons send).
+   If there is no API key and mock mode is off, nothing is sent and days stay pending.
 3. Each `active` plan is processed in turn, under that plan's lock. A plan that just failed waits
    **3 min** before the next try.
 
@@ -130,6 +131,19 @@ A successful send clears `last_error`.
 - A morning send marks the day `sent` (with `late = false`). If the date is today, a `skipped` or
   `failed` reminder goes back to `pending`, and a `completed` plan becomes `active` again.
 
+### "Send to everyone now" buttons (`POST /api/planner/send-all?kind=morning|reminder`)
+- Runs in the background for every `active` plan, one by one, with the Settings delay between
+  students who got a message. Only one run at a time (a second press gives 409).
+- `morning`: the same morning logic as the scheduler (catch-up and apology included) but **without
+  waiting for `send_time`**. A student who already has today `sent` is not sent again.
+- `reminder`: sends today's reminder now, **without `reminder_time` and without the 60 min gap**.
+  It needs today's morning to be `sent`.
+- Per-student result: `sent`, `catchup`, `already`, `blocked`, `failed` (with the error), `nothing`
+  (no work today), `not_ready` (reminder, but morning not sent). The run stops early on a
+  401/403 session error. It can be stopped from the UI.
+- `GET /api/planner/today` gives the counts shown on the card: active, morning_due, catchup_due,
+  morning_sent, morning_failed, no_work, reminder_ready, reminder_sent, blocked, plus the last job.
+
 ## 7. API (`/api/planner`)
 | Method | Path | Purpose |
 |---|---|---|
@@ -148,11 +162,19 @@ A successful send clears `last_error`.
 | DELETE | `/plans/{id}` | delete |
 | GET | `/plans/{id}/report.csv` | per-day report (UTF-8 BOM, opens in Excel) |
 | GET | `/status` | active plan count, local time, last scheduler tick |
+| GET | `/today` | today's counts for the buttons + last bulk job |
+| POST | `/send-all?kind=morning\|reminder` | send to every active student now (background job) |
+| GET | `/send-all` | progress / result of the bulk job |
+| POST | `/send-all/stop` | stop the bulk job after the current student |
 
 Settings: `PUT /api/settings` accepts `planner_send_time` and `planner_reminder_time`
-(HH:MM, defaults 07:00 / 21:00).
+(HH:MM, defaults 07:00 / 21:00) and `planner_auto_send` (bool, default true).
 
 ## 8. UI
+- **Today card** (top of the list): today's date and counts, **📤 Aaj ka plan sab ko bhejo (n)** and
+  **🌙 Raat ka reminder sab ko (n)** with a time estimate. Pressing one asks for confirmation, then
+  shows a progress bar, the current student, a Stop button, and a result table (click a name to
+  open that plan).
 - **List**: one card per plan with name, status, number, date range, times, the next message
   (or last error) and progress; buttons Template sheet, Refresh, New plan. A banner warns that the
   portal must be running.

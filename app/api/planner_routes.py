@@ -16,7 +16,7 @@ from app.api.routes import ALLOWED_CONTACT_EXT, _save_upload, _upload_path
 from app.config import settings
 from app.db import get_db
 from app.models import DayStatus, PlanDay, PlanStatus, StudyPlan
-from app.services import blocklist, planner
+from app.services import blocklist, planner, settings_store
 from app.services.contacts import ContactFileError, normalize_phone
 from app.services.planner_scheduler import scheduler
 from app.services.settings_store import TIME_RE
@@ -411,3 +411,60 @@ def scheduler_status(db: Session = Depends(get_db)):
     active = db.scalar(select(func.count()).select_from(StudyPlan).where(StudyPlan.status == PlanStatus.ACTIVE.value))
     return {"active_plans": active or 0, "now": planner.local_now().isoformat(timespec="minutes"),
             "last_check": scheduler.last_tick.isoformat(timespec="seconds") if scheduler.last_tick else None}
+
+
+# ------------------------------------------------------------------ "send to everyone now" button
+@router.get("/today")
+def today_summary(db: Session = Depends(get_db)):
+    """What the two buttons would do right now: how many students still need today's plan / reminder."""
+    today = planner.local_now().date()
+    counts = {"active": 0, "morning_due": 0, "catchup_due": 0, "morning_sent": 0, "morning_failed": 0, "no_work": 0,
+              "reminder_ready": 0, "reminder_sent": 0, "blocked": 0}
+    for plan in db.scalars(select(StudyPlan).where(StudyPlan.status == PlanStatus.ACTIVE.value)):
+        counts["active"] += 1
+        if blocklist.is_blocked(db, plan.phone):
+            counts["blocked"] += 1
+            continue
+        days = list(db.scalars(select(PlanDay).where(PlanDay.plan_id == plan.id, PlanDay.day <= today)))
+        todays = next((d for d in days if d.day == today), None)
+        due = [d for d in days if d.status == PENDING]
+        if due:
+            counts["morning_due"] += 1
+            counts["catchup_due"] += any(d.day < today for d in due)
+        elif todays and todays.status == SENT:
+            counts["morning_sent"] += 1
+        elif todays and todays.status == FAILED:
+            counts["morning_failed"] += 1
+        else:
+            counts["no_work"] += 1
+        if todays and todays.status == SENT:
+            if todays.reminder_status == SENT:
+                counts["reminder_sent"] += 1
+            elif todays.reminder_status == PENDING:
+                counts["reminder_ready"] += 1
+    return {"date": today.isoformat(), "date_label": planner.fmt_date(today), "day": planner.day_name(today),
+            **counts, "job": scheduler.job}
+
+
+@router.post("/send-all")
+async def send_all(kind: str = "morning", db: Session = Depends(get_db)):
+    if kind not in ("morning", "reminder"):
+        raise HTTPException(422, "kind must be morning or reminder")
+    cfg = settings_store.load(db)
+    if not cfg.api_key and not settings.wasender_mock:
+        raise HTTPException(400, "Pehle Settings mein WasenderAPI API key add karein.")
+    try:
+        return scheduler.start_bulk(kind)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc))
+
+
+@router.get("/send-all")
+def send_all_status():
+    return scheduler.job or {"running": False}
+
+
+@router.post("/send-all/stop")
+def send_all_stop():
+    scheduler.stop_bulk()
+    return scheduler.job or {"running": False}

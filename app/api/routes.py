@@ -121,6 +121,7 @@ class SettingsIn(BaseModel):
     max_retries: int | None = Field(None, ge=0, le=10)
     planner_send_time: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     planner_reminder_time: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    planner_auto_send: bool | None = None
 
 
 @router.get("/settings")
