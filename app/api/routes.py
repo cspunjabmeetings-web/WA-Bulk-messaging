@@ -119,6 +119,8 @@ class SettingsIn(BaseModel):
     batch_pause_sec: int | None = Field(None, ge=0, le=7_200)
     daily_limit: int | None = Field(None, ge=0, le=100_000)
     max_retries: int | None = Field(None, ge=0, le=10)
+    planner_send_time: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
+    planner_reminder_time: str | None = Field(None, pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
 @router.get("/settings")

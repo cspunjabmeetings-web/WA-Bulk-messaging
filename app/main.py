@@ -10,10 +10,12 @@ from fastapi import FastAPI, Form, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.planner_routes import router as planner_router
 from app.api.routes import router
 from app.config import BASE_DIR, settings
 from app.db import init_db
 from app.services.campaign_runner import runner
+from app.services.planner_scheduler import scheduler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
 STATIC_DIR = BASE_DIR / "static"
@@ -24,7 +26,9 @@ COOKIE = "wa_portal_auth"
 async def lifespan(_: FastAPI):
     init_db()
     runner.recover_after_restart()
+    scheduler.start()          # study planner: daily plan + night reminder
     yield
+    await scheduler.shutdown()
     await runner.shutdown()
 
 
@@ -73,6 +77,7 @@ def logout():
 
 # ------------------------------------------------------------------ routes
 app.include_router(router)
+app.include_router(planner_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 

@@ -30,7 +30,7 @@ def _bool(name: str, default: bool = False) -> bool:
 @dataclass(frozen=True)
 class Settings:
     app_name: str = "WA Bulk Portal"
-    version: str = "1.1.0"
+    version: str = "1.2.0"
     data_dir: Path = field(default_factory=lambda: Path(os.getenv("DATA_DIR", BASE_DIR / "data")))
     host: str = os.getenv("HOST", "127.0.0.1")
     port: int = int(os.getenv("PORT", "8000"))
@@ -45,6 +45,9 @@ class Settings:
 
     default_country: str = os.getenv("DEFAULT_COUNTRY", "PK")
     max_upload_mb: int = int(os.getenv("MAX_UPLOAD_MB", "20"))
+
+    # Study planner: messages go out by this clock (Pakistan has no daylight saving)
+    timezone: str = os.getenv("TIMEZONE", "Asia/Karachi")
 
     @property
     def db_url(self) -> str:

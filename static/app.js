@@ -19,7 +19,7 @@ function escapeHtml(s) {
 
 function portal() {
   return {
-    tabs: [{ id: 'new', label: 'New campaign' }, { id: 'campaigns', label: 'Campaigns & reports' }, { id: 'blocklist', label: 'Blocklist' }, { id: 'settings', label: 'Settings' }],
+    tabs: [{ id: 'new', label: 'New campaign' }, { id: 'planner', label: 'Study Planner' }, { id: 'campaigns', label: 'Campaigns & reports' }, { id: 'blocklist', label: 'Blocklist' }, { id: 'settings', label: 'Settings' }],
     tab: 'new',
     toasts: [],
     settings: {}, sForm: {}, apiKeyInput: '',
@@ -40,6 +40,15 @@ function portal() {
     blockForm: { numbers: '', reason: 'stop', note: '' },
     blockDialog: { open: false, phone: '', reason: 'stop', note: '' },
 
+    // study planner
+    pView: 'list', plans: [], plan: null, pDefaults: { placeholders: {} },
+    pUpload: null, pDateCol: '', pUploading: false, pCreating: false, pTesting: false, pTestPhone: '',
+    pForm: {}, pRendered: {}, pPreviewKind: 'message', pRenderTimer: null, pPoller: null,
+    pEdit: null, pDayFilter: '',
+    dayStatusLabels: { pending: 'Pending', sent: 'Sent', failed: 'Failed', skipped: 'Skipped', missed: 'Missed' },
+    previewKinds: [['message', '☀️ Subah'], ['reminder', '🌙 Raat'], ['catchup', '🙏 Maazrat']],
+    dayFilters: [['', 'all'], ['upcoming', 'upcoming'], ['sent', 'sent'], ['problems', 'failed / missed'], ['skipped', 'skipped']],
+
     async init() {
       const h = location.hash.replace('#', '');
       if (this.tabs.some(t => t.id === h)) this.tab = h;
@@ -51,6 +60,8 @@ function portal() {
       this.checkConnection();
       this.loadCampaigns();
       this.loadBlocked();
+      this.loadPlannerDefaults();
+      if (this.tab === 'planner') this.loadPlans();
       setInterval(() => this.checkConnection(), 60000);
     },
 
@@ -58,6 +69,7 @@ function portal() {
       this.tab = id; location.hash = id;
       if (id === 'campaigns') this.loadCampaigns();
       if (id === 'blocklist') this.loadBlocked();
+      if (id === 'planner') { this.loadPlans(); if (this.plan) this.refreshPlan(); }
     },
 
     toast(msg, type = 'info') {
@@ -70,8 +82,9 @@ function portal() {
     async loadSettings() {
       try {
         this.settings = await api('/api/settings');
-        const { min_delay_sec, max_delay_sec, batch_size, batch_pause_sec, daily_limit, max_retries } = this.settings;
+        const { min_delay_sec, max_delay_sec, batch_size, batch_pause_sec, daily_limit, max_retries, planner_send_time, planner_reminder_time } = this.settings;
         this.sForm = { min_delay_sec, max_delay_sec, batch_size, batch_pause_sec, daily_limit, max_retries };
+        this.plannerTimes = { planner_send_time, planner_reminder_time };
       } catch (e) { this.toast(e.message, 'error'); }
     },
     async saveSettings(values) {
@@ -267,13 +280,192 @@ function portal() {
                not_interested: 'bg-slate-100 text-slate-600', other: 'bg-slate-100 text-slate-600' }[r] || 'bg-slate-100';
     },
 
+    // ---------------- study planner
+    async loadPlannerDefaults() {
+      try { this.pDefaults = await api('/api/planner/defaults'); } catch (e) { /* shown later if needed */ }
+    },
+    async loadPlans() {
+      try { this.plans = await api('/api/planner/plans'); } catch (e) { this.toast(e.message, 'error'); }
+    },
+    openNewPlan() {
+      this.closePlan();
+      this.pUpload = null; this.pDateCol = ''; this.pRendered = {}; this.pPreviewKind = 'message';
+      this.pForm = {
+        student_name: '', phone: '',
+        send_time: this.settings.planner_send_time || '07:00', reminder_time: this.settings.planner_reminder_time || '21:00',
+        message_template: this.pDefaults.message_template || '', reminder_template: this.pDefaults.reminder_template || '',
+        catchup_template: this.pDefaults.catchup_template || '',
+      };
+      this.pView = 'new';
+    },
+    backToPlans() { this.closePlan(); this.pView = 'list'; this.loadPlans(); },
+    async pickPlanSheet(file) {
+      if (!file) return;
+      this.pUploading = true; this.pUpload = null; this.pRendered = {};
+      const fd = new FormData(); fd.append('file', file);
+      try {
+        this.pUpload = await api('/api/planner/preview', { method: 'POST', body: fd });
+        this.pDateCol = this.pUpload.date_column;
+        if (!this.pForm.student_name) this.pForm.student_name = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+        this.renderPlan(0);
+      } catch (e) { this.toast(e.message, 'error'); }
+      this.pUploading = false;
+    },
+    async reparsePlan() {
+      const fd = new FormData(); fd.append('date_column', this.pDateCol);
+      try {
+        const filename = this.pUpload.filename;
+        this.pUpload = { ...(await api(`/api/planner/preview/${this.pUpload.upload_id}`, { method: 'POST', body: fd })), filename };
+        this.renderPlan(0);
+      } catch (e) { this.toast(e.message, 'error'); }
+    },
+    // live preview of the 3 messages, rendered by the server exactly as they will be sent
+    renderPlan(delay = 400) {
+      clearTimeout(this.pRenderTimer);
+      this.pRenderTimer = setTimeout(async () => {
+        const f = this.pEdit || this.pForm;
+        const body = { student_name: f.student_name, message_template: f.message_template,
+                       reminder_template: f.reminder_template, catchup_template: f.catchup_template };
+        if (this.pEdit) body.plan_id = this.plan.id;
+        else if (this.pUpload) { body.upload_id = this.pUpload.upload_id; body.date_column = this.pDateCol; }
+        else return;
+        try { this.pRendered = await api('/api/planner/render', jsonOpts('POST', body)); } catch (e) { this.toast(e.message, 'error'); }
+      }, delay);
+    },
+    insertPlanVar(ref, field, key) {
+      const f = this.pEdit || this.pForm, el = document.getElementById(ref), token = `{${key}}`;
+      const s = el?.selectionStart ?? f[field].length;
+      f[field] = f[field].slice(0, s) + token + f[field].slice(el?.selectionEnd ?? s);
+      this.$nextTick(() => { if (el) { el.focus(); el.selectionStart = el.selectionEnd = s + token.length; } });
+      this.renderPlan();
+    },
+    resetTemplate(field) {
+      (this.pEdit || this.pForm)[field] = this.pDefaults[field] || '';
+      this.renderPlan(0);
+    },
+    planVarKeys(kind) {
+      const keys = [...(this.pDefaults.placeholders?.[kind] || [])];
+      if (kind !== 'catchup') (this.pEdit ? this.plan.task_columns : this.pUpload?.task_columns || []).forEach(c => { if (!keys.includes(c)) keys.push(c); });
+      return keys;
+    },
+    tplFields(prefix) {
+      return [{ f: 'message_template', k: 'message', ref: prefix + 'Msg', label: '☀️ Subah ka message' },
+              { f: 'reminder_template', k: 'reminder', ref: prefix + 'Rem', label: '🌙 Raat ka reminder' },
+              { f: 'catchup_template', k: 'catchup', ref: prefix + 'Cat', label: '🙏 Maazrat wala message (jab portal band raha ho)' }];
+    },
+    canCreatePlan() {
+      const f = this.pForm;
+      return this.pUpload && this.pUpload.upcoming_count > 0 && f.student_name.trim() && f.phone.trim() && f.send_time && f.reminder_time && f.reminder_time > f.send_time;
+    },
+    async saveDefaultTimes(f) {
+      try {
+        await api('/api/settings', jsonOpts('PUT', { planner_send_time: f.send_time, planner_reminder_time: f.reminder_time }));
+        await this.loadSettings();
+        this.toast(`Default time saved: subah ${f.send_time} · raat ${f.reminder_time}`);
+      } catch (e) { this.toast(e.message, 'error'); }
+    },
+    async sendPlanTest() {
+      const text = this.pRendered[this.pPreviewKind];
+      if (!text) return this.toast('Pehle sheet upload karein', 'error');
+      this.pTesting = true;
+      try {
+        const r = await api('/api/test-message', jsonOpts('POST', { phone: this.pTestPhone, message: text }));
+        this.toast(`Test sent to ${r.phone} ✅`);
+      } catch (e) { this.toast(e.message, 'error'); }
+      this.pTesting = false;
+    },
+    async createPlan() {
+      this.pCreating = true;
+      try {
+        const p = await api('/api/planner/plans', jsonOpts('POST', {
+          ...this.pForm, upload_id: this.pUpload.upload_id, date_column: this.pDateCol, filename: this.pUpload.filename || '' }));
+        this.toast(`${p.student_name} ka study plan active ho gaya ✅`);
+        this.pUpload = null;
+        this.openPlan(p.id);
+      } catch (e) { this.toast(e.message, 'error'); }
+      this.pCreating = false;
+    },
+    async openPlan(id) {
+      this.pEdit = null; this.pDayFilter = '';
+      await this.refreshPlan(id);
+      this.pView = 'detail';
+      clearInterval(this.pPoller);
+      this.pPoller = setInterval(() => { if (this.tab === 'planner' && this.plan && !this.pEdit) this.refreshPlan(); }, 20000);
+    },
+    closePlan() { clearInterval(this.pPoller); this.plan = null; this.pEdit = null; },
+    async refreshPlan(id) {
+      try { this.plan = await api(`/api/planner/plans/${id || this.plan.id}`); } catch (e) { this.toast(e.message, 'error'); }
+    },
+    async planAction(name) {
+      try { this.plan = await api(`/api/planner/plans/${this.plan.id}/${name}`, { method: 'POST' });
+            this.toast(name === 'pause' ? 'Plan pause ho gaya' : 'Plan dobara active ✅'); }
+      catch (e) { this.toast(e.message, 'error'); }
+    },
+    async replacePlanSheet(file) {
+      if (!file) return;
+      if (!confirm('Aaj aur aage ki dates nayi sheet se badal di jayengi. Purani history rahegi. Continue?')) return;
+      const fd = new FormData(); fd.append('file', file);
+      try {
+        const r = await api(`/api/planner/plans/${this.plan.id}/replace-sheet`, { method: 'POST', body: fd });
+        this.plan = r.plan;
+        this.toast(`Nayi sheet lag gayi: ${r.added} din add, ${r.removed} purane din hataye`);
+      } catch (e) { this.toast(e.message, 'error'); }
+    },
+    async sendDay(d, kind) {
+      const what = kind === 'reminder' ? 'raat ka reminder' : 'is din ka plan';
+      if (!confirm(`${d.date_label} ka ${what} abhi ${this.plan.student_name} ko bhejein?`)) return;
+      d._sending = true;
+      try { await api(`/api/planner/days/${d.id}/send?kind=${kind}`, { method: 'POST' }); this.toast('Bhej diya ✅'); }
+      catch (e) { this.toast(e.message, 'error'); }
+      d._sending = false;
+      this.refreshPlan();
+    },
+    async deletePlan() {
+      if (!confirm(`${this.plan.student_name} ka study plan aur us ki report hamesha ke liye delete karein?`)) return;
+      try { await api(`/api/planner/plans/${this.plan.id}`, { method: 'DELETE' }); this.toast('Deleted'); this.backToPlans(); }
+      catch (e) { this.toast(e.message, 'error'); }
+    },
+    startEdit() {
+      const p = this.plan;
+      this.pEdit = { student_name: p.student_name, phone: p.raw_phone || p.phone, send_time: p.send_time, reminder_time: p.reminder_time,
+                     message_template: p.message_template, reminder_template: p.reminder_template, catchup_template: p.catchup_template };
+      this.pPreviewKind = 'message';
+      this.renderPlan(0);
+    },
+    async saveEdit() {
+      if (this.pEdit.reminder_time <= this.pEdit.send_time) return this.toast('Reminder ka time subah ke time ke baad hona chahiye', 'error');
+      try { this.plan = await api(`/api/planner/plans/${this.plan.id}`, jsonOpts('PUT', this.pEdit)); this.pEdit = null; this.toast('Plan update ho gaya ✅'); }
+      catch (e) { this.toast(e.message, 'error'); }
+    },
+    filteredDays() {
+      const days = this.plan?.days || [], f = this.pDayFilter;
+      if (f === 'upcoming') return days.filter(d => !d.is_past);
+      if (f === 'problems') return days.filter(d => ['failed', 'missed'].includes(d.status) || d.reminder_status === 'failed');
+      return f ? days.filter(d => d.status === f) : days;
+    },
+    nextLabel(n) {
+      if (!n) return '';
+      const what = { morning: 'subah ka plan', reminder: 'raat ka reminder', catchup: 'maazrat + pichla aur aaj ka kaam' }[n.kind];
+      const when = n.due ? 'abhi (agle 1 minute mein)' : (n.today ? 'Aaj ' : n.tomorrow ? 'Kal ' : this.fmtDay(n.date) + ' ') + n.time;
+      return `${when} · ${what}`;
+    },
+    fmtDay(iso) {
+      if (!iso) return '';
+      const [y, m, d] = iso.split('-');
+      return `${d}-${m}-${y}`;
+    },
+    fmtTime(iso) {
+      if (!iso) return '';
+      return new Date(/[zZ]|[+-]\d\d:\d\d$/.test(iso) ? iso : iso + 'Z').toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    },
+
     // ---------------- ui helpers
     statusClass(s) {
       return {
         running: 'bg-blue-100 text-blue-700', sending: 'bg-blue-100 text-blue-700', completed: 'bg-emerald-100 text-emerald-700',
         sent: 'bg-emerald-100 text-emerald-700', paused: 'bg-amber-100 text-amber-800', pending: 'bg-slate-100 text-slate-600',
         draft: 'bg-slate-100 text-slate-600', failed: 'bg-rose-100 text-rose-700', cancelled: 'bg-slate-200 text-slate-600',
-        skipped: 'bg-slate-100 text-slate-500',
+        skipped: 'bg-slate-100 text-slate-500', active: 'bg-emerald-100 text-emerald-700', missed: 'bg-orange-100 text-orange-700',
       }[s] || 'bg-slate-100';
     },
     fmtDate(iso) {

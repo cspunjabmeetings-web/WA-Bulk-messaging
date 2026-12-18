@@ -1,0 +1,413 @@
+"""REST API for the Study Planner tab."""
+from __future__ import annotations
+
+import csv
+import io
+import re
+from datetime import date, datetime, timedelta
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.api.routes import ALLOWED_CONTACT_EXT, _save_upload, _upload_path
+from app.config import settings
+from app.db import get_db
+from app.models import DayStatus, PlanDay, PlanStatus, StudyPlan
+from app.services import blocklist, planner
+from app.services.contacts import ContactFileError, normalize_phone
+from app.services.planner_scheduler import scheduler
+from app.services.settings_store import TIME_RE
+from app.services.wasender import WasenderError
+
+router = APIRouter(prefix="/api/planner")
+PENDING, SENT, FAILED, SKIPPED, MISSED = (s.value for s in DayStatus)
+
+
+# ------------------------------------------------------------------ helpers
+def _sheet(upload_id: str, date_column: str | None) -> planner.PlanSheet:
+    try:
+        return planner.parse_plan_sheet(_upload_path(upload_id), date_column or None)
+    except ContactFileError as exc:
+        raise HTTPException(422, str(exc))
+
+
+def _get_plan(db: Session, plan_id: int) -> StudyPlan:
+    plan = db.get(StudyPlan, plan_id)
+    if not plan:
+        raise HTTPException(404, "Plan not found")
+    return plan
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt else None
+
+
+def _next_message(plan: StudyPlan, days: list[PlanDay], today: date) -> dict | None:
+    """What goes out next, for the plans list ('Aaj 07:00', 'Kal 21:00' ...)."""
+    if plan.status != PlanStatus.ACTIVE.value:
+        return None
+    now_t = planner.local_now().time()
+    todays = next((d for d in days if d.day == today), None)
+    if todays and todays.status == SENT and todays.reminder_status == PENDING:
+        return {"kind": "reminder", "date": today.isoformat(), "time": plan.reminder_time, "today": True,
+                "due": now_t >= planner.parse_hhmm(plan.reminder_time)}
+    pending = [d for d in days if d.status == PENDING]
+    if not pending:
+        return None
+    first = pending[0]
+    if first.day <= today:
+        catchup = any(d.day < today for d in pending)
+        return {"kind": "catchup" if catchup else "morning", "date": today.isoformat(), "time": plan.send_time,
+                "today": True, "due": now_t >= planner.parse_hhmm(plan.send_time)}
+    return {"kind": "morning", "date": first.day.isoformat(), "time": plan.send_time, "due": False,
+            "today": False, "tomorrow": first.day == today + timedelta(days=1)}
+
+
+def _plan_dict(db: Session, plan: StudyPlan, with_days: bool = False) -> dict:
+    today = planner.local_now().date()
+    days = list(db.scalars(select(PlanDay).where(PlanDay.plan_id == plan.id).order_by(PlanDay.day)))
+    stats = {s.value: 0 for s in DayStatus}
+    reminders = {s.value: 0 for s in DayStatus}
+    for d in days:
+        stats[d.status] = stats.get(d.status, 0) + 1
+        reminders[d.reminder_status] = reminders.get(d.reminder_status, 0) + 1
+    countable = len(days) - stats[SKIPPED]
+    todays = next((d for d in days if d.day == today), None)
+    data = {
+        "id": plan.id, "student_name": plan.student_name, "phone": plan.phone, "raw_phone": plan.raw_phone,
+        "send_time": plan.send_time, "reminder_time": plan.reminder_time, "status": plan.status,
+        "message_template": plan.message_template, "reminder_template": plan.reminder_template,
+        "catchup_template": plan.catchup_template, "task_columns": plan.task_columns,
+        "source_filename": plan.source_filename, "last_error": plan.last_error,
+        "created_at": _iso(plan.created_at),
+        "total_days": len(days), "stats": stats, "reminders": reminders,
+        "progress": round(100 * stats[SENT] / countable, 1) if countable else 0,
+        "first_day": days[0].day.isoformat() if days else None,
+        "last_day": days[-1].day.isoformat() if days else None,
+        "today": {"status": todays.status, "reminder_status": todays.reminder_status} if todays else None,
+        "next": _next_message(plan, days, today),
+        "blocked": blocklist.is_blocked(db, plan.phone),
+    }
+    if with_days:
+        data["days"] = [{
+            "id": d.id, "date": d.day.isoformat(), "date_label": planner.fmt_date(d.day),
+            "day": planner.day_name(d.day), "is_today": d.day == today, "is_past": d.day < today,
+            "tasks": planner.format_tasks(d.rows, plan.task_columns or []), "row_count": len(d.rows),
+            "status": d.status, "late": d.late, "attempts": d.attempts, "error": d.error,
+            "sent_at": _iso(d.sent_at), "message_id": d.message_id,
+            "reminder_status": d.reminder_status, "reminder_error": d.reminder_error,
+            "reminder_sent_at": _iso(d.reminder_sent_at),
+        } for d in days]
+    return data
+
+
+def _add_days(db: Session, plan: StudyPlan, sheet: planner.PlanSheet, today: date, only_from: date | None = None,
+              existing: set[date] | None = None) -> int:
+    """Insert one PlanDay per date. Dates before today are kept for the record but marked skipped."""
+    n = 0
+    for d, rows in sorted(sheet.days.items()):
+        if (only_from and d < only_from) or (existing and d in existing):
+            continue
+        past = d < today
+        db.add(PlanDay(plan_id=plan.id, day=d, rows=rows,
+                       status=SKIPPED if past else PENDING, reminder_status=SKIPPED if past else PENDING,
+                       error="Plan banne se pehle ki date" if past else None))
+        n += 1
+    return n
+
+
+def _check_times(send_time: str, reminder_time: str) -> None:
+    if planner.parse_hhmm(reminder_time) <= planner.parse_hhmm(send_time):
+        raise HTTPException(422, "Raat ke reminder ka time subah ke message ke time ke baad hona chahiye.")
+
+
+class _Times(BaseModel):
+    send_time: str = "07:00"
+    reminder_time: str = "21:00"
+
+    @field_validator("send_time", "reminder_time")
+    @classmethod
+    def _hhmm(cls, v: str) -> str:
+        v = (v or "").strip()[:5]
+        if not TIME_RE.fullmatch(v):
+            raise ValueError("Time HH:MM format mein hona chahiye, maslan 07:00")
+        return v
+
+
+# ------------------------------------------------------------------ sheet preview / template
+@router.get("/template.xlsx")
+def download_template():
+    content = planner.build_template_xlsx(planner.local_now().date() + timedelta(days=1))
+    return StreamingResponse(
+        iter([content]), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="study-planner-template.xlsx"'})
+
+
+@router.get("/defaults")
+def defaults():
+    return {"message_template": planner.DEFAULT_MESSAGE_TEMPLATE,
+            "reminder_template": planner.DEFAULT_REMINDER_TEMPLATE,
+            "catchup_template": planner.DEFAULT_CATCHUP_TEMPLATE,
+            "placeholders": planner.PLACEHOLDER_HELP,
+            "timezone": str(planner.LOCAL_TZ), "now": planner.local_now().isoformat(timespec="minutes"),
+            "max_catchup_days": 7}
+
+
+@router.post("/preview")
+async def preview_sheet(file: UploadFile = File(...), date_column: str | None = Form(None)):
+    path = await _save_upload(file, ALLOWED_CONTACT_EXT, settings.max_upload_mb)
+    try:
+        sheet = planner.parse_plan_sheet(path, date_column or None)
+    except ContactFileError as exc:
+        path.unlink(missing_ok=True)
+        raise HTTPException(422, str(exc))
+    return {"upload_id": path.name, "filename": file.filename, **sheet.summary(planner.local_now().date())}
+
+
+@router.post("/preview/{upload_id}")
+def repreview_sheet(upload_id: str, date_column: str = Form(...)):
+    return {"upload_id": upload_id, **_sheet(upload_id, date_column).summary(planner.local_now().date())}
+
+
+class RenderIn(BaseModel):
+    upload_id: str | None = None
+    plan_id: int | None = None
+    date_column: str | None = None
+    student_name: str = ""
+    message_template: str = ""
+    reminder_template: str = ""
+    catchup_template: str = ""
+
+
+@router.post("/render")
+def render_preview(body: RenderIn, db: Session = Depends(get_db)):
+    """The three messages exactly as the student will get them, for the live preview."""
+    today = planner.local_now().date()
+    if body.plan_id:
+        plan = _get_plan(db, body.plan_id)
+        columns = plan.task_columns or []
+        days = {d.day: d.rows for d in db.scalars(select(PlanDay).where(PlanDay.plan_id == plan.id))}
+    elif body.upload_id:
+        sheet = _sheet(body.upload_id, body.date_column)
+        columns, days = sheet.task_columns, sheet.days
+    else:
+        raise HTTPException(422, "upload_id or plan_id is required")
+    ordered = sorted(days)
+    upcoming = [d for d in ordered if d >= today] or ordered
+    first = upcoming[0]
+    name = body.student_name.strip() or "Student"
+    # sample for the "sorry" message: the day before the first upcoming day, as if it was missed
+    missed_day = next((d for d in reversed(ordered) if d < first), None)
+    missed = [(missed_day, days[missed_day])] if missed_day else [(first - timedelta(days=1), days[first])]
+    return {
+        "date": first.isoformat(),
+        "message": planner.render_day(body.message_template, name, first, days[first], columns),
+        "reminder": planner.render_reminder(body.reminder_template, name, first, days[first], columns),
+        "catchup": planner.render_catchup(body.catchup_template, name, missed, (first, days[first]), columns),
+    }
+
+
+# ------------------------------------------------------------------ plans
+class PlanIn(_Times):
+    upload_id: str
+    date_column: str | None = None
+    filename: str = ""
+    student_name: str = Field(..., min_length=1, max_length=200)
+    phone: str = Field(..., min_length=5, max_length=64)
+    message_template: str = ""
+    reminder_template: str = ""
+    catchup_template: str = ""
+
+
+def _clean_phone(raw: str) -> str:
+    phone = normalize_phone(raw, settings.default_country)
+    if not phone:
+        raise HTTPException(422, "WhatsApp number sahi nahi hai (maslan 03001234567).")
+    return phone
+
+
+def _clean_templates(body) -> dict:
+    out = {}
+    for key, default in (("message_template", planner.DEFAULT_MESSAGE_TEMPLATE),
+                         ("reminder_template", planner.DEFAULT_REMINDER_TEMPLATE),
+                         ("catchup_template", planner.DEFAULT_CATCHUP_TEMPLATE)):
+        value = getattr(body, key, None)
+        if value is None:
+            continue
+        value = value.strip() or default
+        if len(value) > 3000:
+            raise HTTPException(422, "Template bahut lamba hai (max 3000 characters).")
+        out[key] = value
+    return out
+
+
+@router.post("/plans")
+def create_plan(body: PlanIn, db: Session = Depends(get_db)):
+    _check_times(body.send_time, body.reminder_time)
+    phone = _clean_phone(body.phone)
+    sheet = _sheet(body.upload_id, body.date_column)
+    today = planner.local_now().date()
+    if not any(d >= today for d in sheet.days):
+        raise HTTPException(422, "Sheet ki saari dates guzar chuki hain. Aaj ya aage ki dates wali sheet upload karein.")
+    plan = StudyPlan(student_name=body.student_name.strip(), phone=phone, raw_phone=body.phone.strip(),
+                     send_time=body.send_time, reminder_time=body.reminder_time,
+                     task_columns=sheet.task_columns, source_filename=body.filename[:300],
+                     **_clean_templates(body))
+    db.add(plan)
+    db.flush()
+    _add_days(db, plan, sheet, today)
+    db.commit()
+    _upload_path(body.upload_id).unlink(missing_ok=True)
+    return _plan_dict(db, plan, with_days=True)
+
+
+@router.get("/plans")
+def list_plans(db: Session = Depends(get_db)):
+    plans = db.scalars(select(StudyPlan).order_by(StudyPlan.id.desc())).all()
+    return [_plan_dict(db, p) for p in plans]
+
+
+@router.get("/plans/{plan_id}")
+def get_plan(plan_id: int, db: Session = Depends(get_db)):
+    return _plan_dict(db, _get_plan(db, plan_id), with_days=True)
+
+
+class PlanUpdate(BaseModel):
+    student_name: str | None = Field(None, min_length=1, max_length=200)
+    phone: str | None = None
+    send_time: str | None = None
+    reminder_time: str | None = None
+    message_template: str | None = None
+    reminder_template: str | None = None
+    catchup_template: str | None = None
+
+
+@router.put("/plans/{plan_id}")
+def update_plan(plan_id: int, body: PlanUpdate, db: Session = Depends(get_db)):
+    plan = _get_plan(db, plan_id)
+    times = _Times(send_time=body.send_time or plan.send_time, reminder_time=body.reminder_time or plan.reminder_time)
+    _check_times(times.send_time, times.reminder_time)
+    plan.send_time, plan.reminder_time = times.send_time, times.reminder_time
+    if body.student_name:
+        plan.student_name = body.student_name.strip()
+    if body.phone and body.phone.strip() != plan.raw_phone:
+        plan.phone, plan.raw_phone = _clean_phone(body.phone), body.phone.strip()
+    for key, value in _clean_templates(body).items():
+        setattr(plan, key, value)
+    db.commit()
+    scheduler.clear_backoff(plan_id)
+    return _plan_dict(db, plan, with_days=True)
+
+
+@router.post("/plans/{plan_id}/pause")
+def pause_plan(plan_id: int, db: Session = Depends(get_db)):
+    plan = _get_plan(db, plan_id)
+    if plan.status == PlanStatus.ACTIVE.value:
+        plan.status = PlanStatus.PAUSED.value
+        db.commit()
+    return _plan_dict(db, plan, with_days=True)
+
+
+@router.post("/plans/{plan_id}/resume")
+def resume_plan(plan_id: int, db: Session = Depends(get_db)):
+    """Days that passed while the plan was paused on purpose are skipped (no 'sorry' message for them)."""
+    plan = _get_plan(db, plan_id)
+    if plan.status != PlanStatus.PAUSED.value:
+        raise HTTPException(409, f"Plan is {plan.status}.")
+    today = planner.local_now().date()
+    for d in db.scalars(select(PlanDay).where(PlanDay.plan_id == plan.id, PlanDay.day < today,
+                                              PlanDay.status == PENDING)):
+        d.status, d.reminder_status, d.error = SKIPPED, SKIPPED, "Plan pause tha"
+    plan.status, plan.last_error = PlanStatus.ACTIVE.value, None
+    db.commit()
+    scheduler.clear_backoff(plan_id)
+    return _plan_dict(db, plan, with_days=True)
+
+
+@router.post("/plans/{plan_id}/replace-sheet")
+async def replace_sheet(plan_id: int, file: UploadFile = File(...), date_column: str | None = Form(None),
+                        db: Session = Depends(get_db)):
+    """New sheet for the same student: today and future dates are replaced, history stays."""
+    plan = _get_plan(db, plan_id)
+    path = await _save_upload(file, ALLOWED_CONTACT_EXT, settings.max_upload_mb)
+    try:
+        sheet = planner.parse_plan_sheet(path, date_column or None)
+    except ContactFileError as exc:
+        raise HTTPException(422, str(exc))
+    finally:
+        path.unlink(missing_ok=True)
+    today = planner.local_now().date()
+    if not any(d >= today for d in sheet.days):
+        raise HTTPException(422, "Nayi sheet mein aaj ya aage ki koi date nahi hai.")
+    async with scheduler.lock(plan_id):
+        kept: set[date] = set()
+        removed = 0
+        for d in db.scalars(select(PlanDay).where(PlanDay.plan_id == plan.id, PlanDay.day >= today)):
+            if d.status == SENT:
+                kept.add(d.day)     # today's message already went out: keep it (and its reminder)
+            else:
+                db.delete(d)
+                removed += 1
+        db.flush()
+        added = _add_days(db, plan, sheet, today, only_from=today, existing=kept)
+        plan.task_columns = sheet.task_columns
+        plan.source_filename = (file.filename or "")[:300]
+        if plan.status == PlanStatus.COMPLETED.value:
+            plan.status = PlanStatus.ACTIVE.value
+        db.commit()
+    return {"added": added, "removed": removed, "kept_sent": len(kept), "plan": _plan_dict(db, plan, with_days=True)}
+
+
+@router.post("/days/{day_id}/send")
+async def send_day_now(day_id: int, kind: str = "morning", db: Session = Depends(get_db)):
+    if kind not in ("morning", "reminder"):
+        raise HTTPException(422, "kind must be morning or reminder")
+    if not db.get(PlanDay, day_id):
+        raise HTTPException(404, "Day not found")
+    try:
+        result = await scheduler.send_now(day_id, kind)
+    except WasenderError as exc:
+        raise HTTPException(exc.status_code if exc.status_code and 400 <= exc.status_code < 600 else 502, exc.message)
+    day = db.get(PlanDay, day_id)
+    db.refresh(day)
+    plan = db.get(StudyPlan, day.plan_id)
+    db.refresh(plan)
+    if plan.status == PlanStatus.COMPLETED.value and kind == "morning" and day.reminder_status == PENDING:
+        plan.status = PlanStatus.ACTIVE.value   # so tonight's reminder still goes
+        db.commit()
+    return result
+
+
+@router.delete("/plans/{plan_id}")
+def delete_plan(plan_id: int, db: Session = Depends(get_db)):
+    db.delete(_get_plan(db, plan_id))
+    db.commit()
+    return {"ok": True}
+
+
+@router.get("/plans/{plan_id}/report.csv")
+def export_plan(plan_id: int, db: Session = Depends(get_db)):
+    plan = _get_plan(db, plan_id)
+    buf = io.StringIO()
+    buf.write("﻿")  # Excel-friendly UTF-8
+    w = csv.writer(buf)
+    w.writerow(["Date", "Day", "Tasks", "Morning status", "Sent late (sorry msg)", "Sent at (UTC)",
+                "Reminder status", "Reminder sent at (UTC)", "Error"])
+    for d in db.scalars(select(PlanDay).where(PlanDay.plan_id == plan.id).order_by(PlanDay.day)):
+        w.writerow([planner.fmt_date(d.day), planner.day_name(d.day),
+                    planner.format_tasks(d.rows, plan.task_columns or []).replace("*", ""),
+                    d.status, "yes" if d.late else "", _iso(d.sent_at) or "", d.reminder_status,
+                    _iso(d.reminder_sent_at) or "", d.error or d.reminder_error or ""])
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", plan.student_name)[:50] or "student"
+    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="study_plan_{plan.id}_{safe}.csv"'})
+
+
+@router.get("/status")
+def scheduler_status(db: Session = Depends(get_db)):
+    active = db.scalar(select(func.count()).select_from(StudyPlan).where(StudyPlan.status == PlanStatus.ACTIVE.value))
+    return {"active_plans": active or 0, "now": planner.local_now().isoformat(timespec="minutes"),
+            "last_check": scheduler.last_tick.isoformat(timespec="seconds") if scheduler.last_tick else None}

@@ -1,6 +1,7 @@
 """Runtime settings persisted in the DB (editable from the portal UI)."""
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass
 
 from sqlalchemy.orm import Session
@@ -17,6 +18,8 @@ class SendingSettings:
     batch_pause_sec: int = 180        # ...take a longer break
     daily_limit: int = 500            # hard safety cap per campaign per day (0 = off)
     max_retries: int = 3              # retries on network / 5xx errors
+    planner_send_time: str = "07:00"      # default morning time for a new study plan (HH:MM)
+    planner_reminder_time: str = "21:00"  # default night reminder time for a new study plan
 
     def masked(self) -> dict:
         d = asdict(self)
@@ -34,6 +37,8 @@ _NUMERIC = {
     "daily_limit": int,
     "max_retries": int,
 }
+_TIME = {"planner_send_time", "planner_reminder_time"}
+TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 
 
 def load(db: Session) -> SendingSettings:
@@ -46,12 +51,16 @@ def load(db: Session) -> SendingSettings:
                 setattr(s, row.key, _NUMERIC[row.key](row.value))
             except ValueError:
                 pass
+        elif row.key in _TIME and TIME_RE.fullmatch(row.value):
+            setattr(s, row.key, row.value)
     return s
 
 
 def save(db: Session, **values) -> SendingSettings:
     for key, value in values.items():
-        if value is None or (key not in _NUMERIC and key != "api_key"):
+        if value is None or (key not in _NUMERIC and key not in _TIME and key != "api_key"):
+            continue
+        if key in _TIME and not TIME_RE.fullmatch(str(value).strip()):
             continue
         row = db.get(Setting, key) or Setting(key=key)
         row.value = str(value).strip()

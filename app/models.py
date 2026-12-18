@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import enum
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -96,3 +96,71 @@ class Recipient(Base):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     campaign: Mapped[Campaign] = relationship(back_populates="recipients")
+
+
+# ---------------------------------------------------------------- study planner
+class PlanStatus(str, enum.Enum):
+    ACTIVE = "active"
+    PAUSED = "paused"
+    COMPLETED = "completed"
+
+
+class DayStatus(str, enum.Enum):
+    PENDING = "pending"    # not sent yet
+    SENT = "sent"
+    FAILED = "failed"      # gave up after retries (can be re-sent by hand)
+    SKIPPED = "skipped"    # date was before the plan started, plan was paused, or number is blocked
+    MISSED = "missed"      # portal was off too long; older than the catch-up window
+
+
+class StudyPlan(Base):
+    """One student + one study-planner sheet. Each date of the sheet becomes a PlanDay."""
+
+    __tablename__ = "study_plans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    student_name: Mapped[str] = mapped_column(String(200))
+    phone: Mapped[str] = mapped_column(String(32))          # E.164
+    raw_phone: Mapped[str] = mapped_column(String(64), default="")
+    send_time: Mapped[str] = mapped_column(String(5), default="07:00")      # HH:MM, local time
+    reminder_time: Mapped[str] = mapped_column(String(5), default="21:00")  # HH:MM, local time
+    message_template: Mapped[str] = mapped_column(Text, default="")
+    reminder_template: Mapped[str] = mapped_column(Text, default="")
+    catchup_template: Mapped[str] = mapped_column(Text, default="")
+    task_columns: Mapped[list] = mapped_column(JSON, default=list)  # sheet columns shown in {tasks}
+    source_filename: Mapped[str] = mapped_column(String(300), default="")
+    status: Mapped[str] = mapped_column(String(20), default=PlanStatus.ACTIVE.value)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    days: Mapped[list["PlanDay"]] = relationship(
+        back_populates="plan", cascade="all, delete-orphan", order_by="PlanDay.day"
+    )
+
+
+class PlanDay(Base):
+    """All the work of one date for one student: one morning message + one night reminder."""
+
+    __tablename__ = "plan_days"
+    __table_args__ = (
+        UniqueConstraint("plan_id", "day", name="uq_plan_day"),   # never two messages for one date
+        Index("ix_plan_day_status", "plan_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    plan_id: Mapped[int] = mapped_column(ForeignKey("study_plans.id", ondelete="CASCADE"))
+    day: Mapped[date] = mapped_column(Date)
+    rows: Mapped[list] = mapped_column(JSON, default=list)   # sheet rows of this date: [{column: value}]
+
+    status: Mapped[str] = mapped_column(String(20), default=DayStatus.PENDING.value)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    late: Mapped[bool] = mapped_column(Boolean, default=False)   # sent later, with the "sorry" message
+    message_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    reminder_status: Mapped[str] = mapped_column(String(20), default=DayStatus.PENDING.value)
+    reminder_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reminder_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    plan: Mapped[StudyPlan] = relationship(back_populates="days")

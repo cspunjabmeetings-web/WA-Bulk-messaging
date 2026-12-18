@@ -16,7 +16,7 @@
       <div class="w-9 h-9 rounded-xl bg-brand-600 grid place-items-center text-white font-bold">W</div>
       <div>
         <div class="font-bold leading-tight">WA Bulk Portal</div>
-        <div class="text-xs text-slate-500">Powered by WasenderAPI · v1.1</div>
+        <div class="text-xs text-slate-500">Powered by WasenderAPI · v1.2</div>
       </div>
     </div>
     <nav class="hidden md:flex gap-1 bg-slate-100 p-1 rounded-xl">
@@ -34,9 +34,9 @@
       </button>
     </div>
   </div>
-  <nav class="md:hidden flex gap-1 px-4 pb-3">
+  <nav class="md:hidden flex gap-1 px-4 pb-3 overflow-x-auto">
     <template x-for="t in tabs" :key="t.id">
-      <button @click="go(t.id)" class="flex-1 py-1.5 rounded-lg text-sm font-semibold"
+      <button @click="go(t.id)" class="flex-1 px-3 py-1.5 rounded-lg text-sm font-semibold whitespace-nowrap"
         :class="tab===t.id ? 'bg-brand-600 text-white' : 'bg-slate-100'" x-text="t.label"></button>
     </template>
   </nav>
@@ -183,6 +183,350 @@
         </div>
       </div>
     </div>
+  </section>
+
+  <!-- ================= STUDY PLANNER ================= -->
+  <section x-show="tab==='planner'" x-cloak>
+
+    <!-- ---------- list of plans ---------- -->
+    <template x-if="pView==='list'">
+      <div>
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-5">
+          <div>
+            <h2 class="text-xl font-bold">Study Planner</h2>
+            <p class="text-sm text-slate-500">Har student ko roz subah us din ka kaam aur raat ko reminder, WhatsApp par khud.</p>
+          </div>
+          <div class="flex gap-2">
+            <a class="btn btn-ghost" href="/api/planner/template.xlsx">⬇ Template sheet</a>
+            <button class="btn btn-ghost" @click="loadPlans()">↻ Refresh</button>
+            <button class="btn btn-primary" @click="openNewPlan()">＋ New plan</button>
+          </div>
+        </div>
+        <div class="card border-amber-200 bg-amber-50 p-4 mb-5 text-sm text-amber-900">
+          ⏰ Messages tabhi jaate hain jab ye portal chal raha ho (PC on + run.bat khula). Agar kisi din band raha to agli baar
+          maazrat ke saath pichla aur aaj ka kaam ek message mein chala jayega (zyada se zyada <b x-text="pDefaults.max_catchup_days || 7"></b> din).
+        </div>
+        <div class="card divide-y">
+          <template x-for="p in plans" :key="p.id">
+            <button class="w-full text-left p-5 hover:bg-slate-50 flex flex-wrap items-center gap-5" @click="openPlan(p.id)">
+              <div class="flex-1 min-w-[240px]">
+                <div class="flex items-center gap-2">
+                  <span class="font-semibold truncate" x-text="p.student_name"></span>
+                  <span class="pill" :class="statusClass(p.status)" x-text="p.status"></span>
+                  <span x-show="p.blocked" class="pill bg-slate-800 text-white">blocklist</span>
+                </div>
+                <div class="text-xs text-slate-500 mt-1">
+                  <span class="font-mono" x-text="p.phone"></span> ·
+                  <span x-text="fmtDay(p.first_day) + ' → ' + fmtDay(p.last_day)"></span> ·
+                  ☀️ <span x-text="p.send_time"></span> · 🌙 <span x-text="p.reminder_time"></span>
+                </div>
+                <div class="text-xs mt-1" :class="p.last_error ? 'text-rose-600' : 'text-brand-700'"
+                  x-text="p.last_error || (p.next ? 'Agla: ' + nextLabel(p.next) : '')"></div>
+                <div class="mt-2 h-2 bg-slate-100 rounded-full overflow-hidden"><div class="h-full bg-brand-500" :style="`width:${p.progress}%`"></div></div>
+              </div>
+              <div class="grid grid-cols-4 gap-4 text-center text-sm shrink-0">
+                <div><div class="font-bold" x-text="p.total_days"></div><div class="text-xs text-slate-500">Days</div></div>
+                <div><div class="font-bold text-emerald-700" x-text="p.stats.sent"></div><div class="text-xs text-slate-500">Sent</div></div>
+                <div><div class="font-bold" x-text="p.stats.pending"></div><div class="text-xs text-slate-500">Pending</div></div>
+                <div><div class="font-bold text-rose-700" x-text="p.stats.failed + p.stats.missed"></div><div class="text-xs text-slate-500">Problem</div></div>
+              </div>
+            </button>
+          </template>
+          <div x-show="!plans.length" class="p-10 text-center text-slate-500">
+            Abhi koi study plan nahi. <a class="text-brand-700 font-semibold hover:underline" href="/api/planner/template.xlsx">Template sheet</a>
+            download karein, student ka plan bharein, phir <button class="text-brand-700 font-semibold hover:underline" @click="openNewPlan()">New plan</button>.
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- ---------- new plan ---------- -->
+    <template x-if="pView==='new'">
+      <div>
+        <button class="text-sm text-slate-500 hover:text-slate-900 mb-4" @click="backToPlans()">← All study plans</button>
+        <div x-show="!settings.api_key_set && !settings.mock_mode" class="mb-6 card border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          ⚠️ WasenderAPI API key abhi set nahi. <button class="underline font-semibold" @click="go('settings')">Settings</button> mein add karein, warna messages nahi jayenge.
+        </div>
+        <div class="grid lg:grid-cols-5 gap-6">
+          <div class="lg:col-span-3 space-y-6">
+            <!-- 1. student -->
+            <div class="card p-6">
+              <h2 class="font-bold text-lg mb-4"><span class="text-brand-600">1.</span> Student</h2>
+              <div class="grid sm:grid-cols-2 gap-4">
+                <div><span class="label">Student ka naam</span><input class="input" x-model="pForm.student_name" @input="renderPlan()" placeholder="e.g. Ali Khan" /></div>
+                <div><span class="label">WhatsApp number</span><input class="input" x-model="pForm.phone" placeholder="03001234567" /></div>
+              </div>
+            </div>
+
+            <!-- 2. sheet -->
+            <div class="card p-6">
+              <div class="flex items-center justify-between mb-4">
+                <h2 class="font-bold text-lg"><span class="text-brand-600">2.</span> Study plan sheet</h2>
+                <a href="/api/planner/template.xlsx" class="text-sm text-brand-700 font-semibold hover:underline">⬇ Download template sheet</a>
+              </div>
+              <label @dragover.prevent="drag=true" @dragleave.prevent="drag=false" @drop.prevent="drag=false; pickPlanSheet($event.dataTransfer.files[0])"
+                class="block border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition"
+                :class="drag ? 'border-brand-500 bg-brand-50' : 'border-slate-300 hover:border-brand-500'">
+                <input type="file" class="hidden" accept=".xlsx,.xls,.csv" @change="pickPlanSheet($event.target.files[0]); $event.target.value=''" />
+                <div class="text-3xl mb-2">📅</div>
+                <div class="font-semibold" x-text="pUpload ? pUpload.filename : 'Excel sheet yahan drop karein ya click karein'"></div>
+                <div class="text-xs text-slate-500 mt-1">Date column + kaam (Subject, Topic, Task, Notes…) · ek din ke kayi kaam alag rows mein</div>
+              </label>
+              <div x-show="pUploading" class="mt-4 text-sm text-slate-500">Sheet parh raha hoon…</div>
+
+              <template x-if="pUpload">
+                <div class="mt-5">
+                  <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
+                    <div class="rounded-xl bg-slate-50 p-3"><div class="text-xl font-bold" x-text="pUpload.day_count"></div><div class="text-xs text-slate-500">Din (dates)</div></div>
+                    <div class="rounded-xl bg-emerald-50 p-3"><div class="text-xl font-bold text-emerald-700" x-text="pUpload.upcoming_count"></div><div class="text-xs text-slate-500">Aaj / aage (bhejne hain)</div></div>
+                    <div class="rounded-xl bg-amber-50 p-3"><div class="text-xl font-bold text-amber-700" x-text="pUpload.past_count"></div><div class="text-xs text-slate-500">Guzri dates (skip)</div></div>
+                    <div class="rounded-xl bg-rose-50 p-3"><div class="text-xl font-bold text-rose-700" x-text="pUpload.invalid_count"></div><div class="text-xs text-slate-500">Galat date rows</div></div>
+                  </div>
+                  <div x-show="pUpload.upcoming_count===0" class="mt-3 text-sm text-rose-700 font-semibold">Is sheet ki saari dates guzar chuki hain. Aaj ya aage ki dates likhein.</div>
+                  <div class="mt-4 grid sm:grid-cols-2 gap-4">
+                    <div>
+                      <span class="label">Date column</span>
+                      <select class="input" x-model="pDateCol" @change="reparsePlan()">
+                        <template x-for="c in pUpload.columns" :key="c"><option :value="c" x-text="c" :selected="c===pDateCol"></option></template>
+                      </select>
+                    </div>
+                    <div class="text-sm text-slate-600 self-end pb-2">Message mein ye columns: <b x-text="pUpload.task_columns.join(', ')"></b></div>
+                  </div>
+                  <details x-show="pUpload.invalid_count" class="mt-3 text-sm">
+                    <summary class="cursor-pointer text-rose-700 font-semibold">Galat date wali rows dekhein</summary>
+                    <ul class="mt-2 space-y-1 text-slate-600">
+                      <template x-for="i in pUpload.sample_invalid" :key="i.row"><li>Row <b x-text="i.row"></b>: "<span x-text="i.raw"></span>" — <span x-text="i.reason"></span></li></template>
+                    </ul>
+                  </details>
+                  <div class="mt-4 overflow-auto max-h-72 rounded-lg border">
+                    <table class="w-full text-sm">
+                      <thead class="bg-slate-50 text-left text-xs uppercase text-slate-500 sticky top-0"><tr><th class="p-2">Date</th><th class="p-2">Kaam</th></tr></thead>
+                      <tbody>
+                        <template x-for="d in pUpload.days" :key="d.date">
+                          <tr class="border-t align-top" :class="d.past ? 'opacity-50' : ''">
+                            <td class="p-2 whitespace-nowrap"><div class="font-semibold" x-text="d.date_label"></div><div class="text-xs text-slate-500" x-text="d.day + (d.past ? ' · skip' : '')"></div></td>
+                            <td class="p-2 whitespace-pre-wrap" x-html="waFormat(d.tasks)"></td>
+                          </tr>
+                        </template>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </template>
+            </div>
+
+            <!-- 3. times -->
+            <div class="card p-6">
+              <h2 class="font-bold text-lg mb-1"><span class="text-brand-600">3.</span> Waqt (Pakistan time)</h2>
+              <p class="text-sm text-slate-500 mb-4">Har student ke liye apna time. Naye plan mein default time pehle se bhara hota hai.</p>
+              <div class="grid sm:grid-cols-2 gap-4">
+                <div><span class="label">☀️ Subah ka plan</span><input type="time" class="input" x-model="pForm.send_time" /></div>
+                <div><span class="label">🌙 Raat ka reminder</span><input type="time" class="input" x-model="pForm.reminder_time" /></div>
+              </div>
+              <div x-show="pForm.reminder_time && pForm.send_time && pForm.reminder_time <= pForm.send_time" class="mt-2 text-sm text-rose-700">Reminder ka time subah ke time ke baad hona chahiye.</div>
+              <button class="mt-3 text-sm text-brand-700 font-semibold hover:underline" @click="saveDefaultTimes(pForm)">Ye time aage ke liye default bana dein</button>
+            </div>
+
+            <!-- 4. templates -->
+            <div class="card p-6 space-y-5">
+              <h2 class="font-bold text-lg"><span class="text-brand-600">4.</span> Messages</h2>
+              <template x-for="t in tplFields('t')" :key="t.f">
+                <div>
+                  <div class="flex items-center justify-between">
+                    <span class="label" x-text="t.label"></span>
+                    <button class="text-xs text-slate-500 hover:text-slate-900" @click="resetTemplate(t.f)">Default</button>
+                  </div>
+                  <textarea :id="t.ref" class="input h-40 resize-y font-mono text-sm" x-model="pForm[t.f]" @input="renderPlan()" @focus="pPreviewKind=t.k"></textarea>
+                  <div class="mt-1 flex flex-wrap gap-2 items-center text-xs">
+                    <span class="text-slate-500">Insert:</span>
+                    <template x-for="key in planVarKeys(t.k)" :key="key">
+                      <button type="button" class="pill bg-slate-100 hover:bg-brand-100 normal-case" @click="pPreviewKind=t.k; insertPlanVar(t.ref, t.f, key)" x-text="'{'+key+'}'"></button>
+                    </template>
+                  </div>
+                </div>
+              </template>
+              <p class="text-xs text-slate-400">{tasks} = us din ke saare kaam ki list · {date} 18-12-2026 · {day} Friday · WhatsApp formatting: *bold* _italic_</p>
+            </div>
+          </div>
+
+          <!-- right: preview + create -->
+          <div class="lg:col-span-2 space-y-6">
+            <div class="card overflow-hidden lg:sticky lg:top-24">
+              <div class="bg-[#075e54] text-white px-4 py-3 text-sm font-semibold flex items-center justify-between">
+                <span>Preview</span>
+                <div class="flex gap-1 text-xs">
+                  <template x-for="k in previewKinds" :key="k[0]">
+                    <button class="px-2 py-1 rounded-md" :class="pPreviewKind===k[0] ? 'bg-white text-[#075e54]' : 'bg-white/10'" @click="pPreviewKind=k[0]" x-text="k[1]"></button>
+                  </template>
+                </div>
+              </div>
+              <div class="wa-bg p-4 min-h-[260px] max-h-[60vh] overflow-auto">
+                <div class="bg-[#d9fdd3] rounded-lg rounded-tr-none shadow-sm p-1.5 ml-auto max-w-[90%]" x-show="pRendered[pPreviewKind]">
+                  <div class="px-1.5 pb-1 text-[0.9rem] whitespace-pre-wrap break-words" x-html="waFormat(pRendered[pPreviewKind] || '')"></div>
+                  <div class="text-[10px] text-slate-500 text-right px-1" x-text="(pPreviewKind==='reminder' ? pForm.reminder_time : pForm.send_time) + ' ✓✓'"></div>
+                </div>
+                <div x-show="!pRendered[pPreviewKind]" class="text-center text-sm text-slate-500 pt-16">Sheet upload karein, yahan message dikhega</div>
+              </div>
+              <div class="p-5 space-y-4 border-t">
+                <div class="text-sm text-slate-600" x-show="pUpload">
+                  <b class="text-slate-900" x-text="pUpload?.upcoming_count"></b> din tak roz ☀️ <b x-text="pForm.send_time"></b> aur 🌙 <b x-text="pForm.reminder_time"></b> par message.
+                  Pehla message: <b x-text="fmtDay(pRendered.date)"></b>.
+                </div>
+                <button class="btn btn-primary w-full justify-center py-3" :disabled="!canCreatePlan() || pCreating" @click="createPlan()">
+                  <span x-text="pCreating ? 'Saving…' : '✅ Plan activate karein'"></span>
+                </button>
+                <div class="pt-2 border-t">
+                  <span class="label">Pehle test bhej dein (recommended)</span>
+                  <div class="flex gap-2">
+                    <input class="input" x-model="pTestPhone" placeholder="Apna number 03xx xxxxxxx" />
+                    <button class="btn btn-ghost whitespace-nowrap" :disabled="!pTestPhone || pTesting || !pRendered[pPreviewKind]" @click="sendPlanTest()" x-text="pTesting?'…':'Send test'"></button>
+                  </div>
+                  <p class="text-xs text-slate-400 mt-1">Jo preview upar dikh raha hai (Subah / Raat / Maazrat) wahi test mein jayega.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- ---------- plan detail ---------- -->
+    <template x-if="pView==='detail' && plan">
+      <div>
+        <button class="text-sm text-slate-500 hover:text-slate-900 mb-4" @click="backToPlans()">← All study plans</button>
+        <div class="flex flex-wrap items-start justify-between gap-4 mb-6">
+          <div>
+            <div class="flex items-center gap-3"><h2 class="text-2xl font-bold" x-text="plan.student_name"></h2>
+              <span class="pill" :class="statusClass(plan.status)" x-text="plan.status"></span>
+              <span x-show="plan.blocked" class="pill bg-slate-800 text-white">blocklist</span></div>
+            <div class="text-sm text-slate-500 mt-1">
+              <span class="font-mono" x-text="plan.phone"></span> · ☀️ <span x-text="plan.send_time"></span> · 🌙 <span x-text="plan.reminder_time"></span>
+              · file: <span x-text="plan.source_filename"></span>
+            </div>
+            <div class="text-sm text-brand-700 mt-1 font-semibold" x-show="plan.next" x-text="'Agla message: ' + nextLabel(plan.next)"></div>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button class="btn btn-primary" x-show="plan.status==='paused'" @click="planAction('resume')">▶ Resume</button>
+            <button class="btn btn-ghost" x-show="plan.status==='active'" @click="planAction('pause')">⏸ Pause</button>
+            <button class="btn btn-ghost" x-show="!pEdit" @click="startEdit()">✏️ Edit</button>
+            <label class="btn btn-ghost cursor-pointer">📄 Nayi sheet
+              <input type="file" class="hidden" accept=".xlsx,.xls,.csv" @change="replacePlanSheet($event.target.files[0]); $event.target.value=''" />
+            </label>
+            <a class="btn btn-ghost" :href="`/api/planner/plans/${plan.id}/report.csv`">⬇ Report</a>
+            <button class="btn btn-danger" @click="deletePlan()">🗑 Delete</button>
+          </div>
+        </div>
+
+        <div x-show="plan.last_error" class="card border-amber-200 bg-amber-50 p-4 mb-6 text-sm text-amber-900" x-text="plan.last_error"></div>
+
+        <!-- edit -->
+        <template x-if="pEdit">
+          <div class="grid lg:grid-cols-5 gap-6 mb-6">
+            <div class="lg:col-span-3 card p-6 space-y-4">
+              <h3 class="font-bold">Plan edit karein</h3>
+              <div class="grid sm:grid-cols-2 gap-4">
+                <div><span class="label">Student ka naam</span><input class="input" x-model="pEdit.student_name" @input="renderPlan()" /></div>
+                <div><span class="label">WhatsApp number</span><input class="input" x-model="pEdit.phone" /></div>
+                <div><span class="label">☀️ Subah ka plan</span><input type="time" class="input" x-model="pEdit.send_time" /></div>
+                <div><span class="label">🌙 Raat ka reminder</span><input type="time" class="input" x-model="pEdit.reminder_time" /></div>
+              </div>
+              <template x-for="t in tplFields('e')" :key="t.f">
+                <div>
+                  <div class="flex items-center justify-between">
+                    <span class="label" x-text="t.label"></span>
+                    <button class="text-xs text-slate-500 hover:text-slate-900" @click="resetTemplate(t.f)">Default</button>
+                  </div>
+                  <textarea :id="t.ref" class="input h-40 resize-y font-mono text-sm" x-model="pEdit[t.f]" @input="renderPlan()" @focus="pPreviewKind=t.k"></textarea>
+                  <div class="mt-1 flex flex-wrap gap-2 items-center text-xs">
+                    <template x-for="key in planVarKeys(t.k)" :key="key">
+                      <button type="button" class="pill bg-slate-100 hover:bg-brand-100 normal-case" @click="pPreviewKind=t.k; insertPlanVar(t.ref, t.f, key)" x-text="'{'+key+'}'"></button>
+                    </template>
+                  </div>
+                </div>
+              </template>
+              <div class="flex gap-2">
+                <button class="btn btn-primary" @click="saveEdit()">Save</button>
+                <button class="btn btn-ghost" @click="pEdit=null">Cancel</button>
+                <button class="btn btn-ghost ml-auto" @click="saveDefaultTimes(pEdit)">Ye time default bana dein</button>
+              </div>
+            </div>
+            <div class="lg:col-span-2 card overflow-hidden h-fit">
+              <div class="bg-[#075e54] text-white px-4 py-3 text-sm font-semibold flex items-center justify-between">
+                <span>Preview</span>
+                <div class="flex gap-1 text-xs">
+                  <template x-for="k in previewKinds" :key="k[0]">
+                    <button class="px-2 py-1 rounded-md" :class="pPreviewKind===k[0] ? 'bg-white text-[#075e54]' : 'bg-white/10'" @click="pPreviewKind=k[0]" x-text="k[1]"></button>
+                  </template>
+                </div>
+              </div>
+              <div class="wa-bg p-4 min-h-[220px] max-h-[60vh] overflow-auto">
+                <div class="bg-[#d9fdd3] rounded-lg rounded-tr-none shadow-sm p-1.5 ml-auto max-w-[90%]" x-show="pRendered[pPreviewKind]">
+                  <div class="px-1.5 pb-1 text-[0.9rem] whitespace-pre-wrap break-words" x-html="waFormat(pRendered[pPreviewKind] || '')"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <div class="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
+          <div class="card p-5"><div class="text-xs text-slate-500 font-semibold uppercase">Total din</div><div class="text-3xl font-bold mt-1" x-text="plan.total_days"></div></div>
+          <div class="card p-5"><div class="text-xs text-slate-500 font-semibold uppercase">☀️ Sent</div><div class="text-3xl font-bold mt-1 text-emerald-600" x-text="plan.stats.sent"></div></div>
+          <div class="card p-5"><div class="text-xs text-slate-500 font-semibold uppercase">🌙 Reminders sent</div><div class="text-3xl font-bold mt-1 text-emerald-600" x-text="plan.reminders.sent"></div></div>
+          <div class="card p-5"><div class="text-xs text-slate-500 font-semibold uppercase">Pending</div><div class="text-3xl font-bold mt-1 text-slate-700" x-text="plan.stats.pending"></div></div>
+          <div class="card p-5"><div class="text-xs text-slate-500 font-semibold uppercase">Failed / missed</div><div class="text-3xl font-bold mt-1 text-rose-600" x-text="plan.stats.failed + plan.stats.missed"></div></div>
+        </div>
+        <div class="card p-5 mb-6">
+          <div class="flex justify-between text-sm mb-2"><span class="font-semibold">Progress</span><span x-text="plan.progress + '%'"></span></div>
+          <div class="h-3 bg-slate-100 rounded-full overflow-hidden"><div class="h-full bg-brand-500 transition-all" :style="`width:${plan.progress}%`"></div></div>
+        </div>
+
+        <div class="card">
+          <div class="p-4 flex flex-wrap gap-3 items-center border-b">
+            <div class="flex gap-1 bg-slate-100 p-1 rounded-lg text-sm">
+              <template x-for="f in dayFilters" :key="f[0]">
+                <button class="px-3 py-1 rounded-md font-semibold" :class="pDayFilter===f[0]?'bg-white shadow':''" @click="pDayFilter=f[0]" x-text="f[1]"></button>
+              </template>
+            </div>
+            <button class="btn btn-ghost ml-auto" @click="refreshPlan()">↻ Refresh</button>
+          </div>
+          <div class="overflow-auto">
+            <table class="w-full text-sm">
+              <thead class="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr>
+                <th class="p-3">Date</th><th class="p-3">Kaam</th><th class="p-3">☀️ Subah</th><th class="p-3">🌙 Raat</th><th class="p-3"></th></tr></thead>
+              <tbody>
+                <template x-for="d in filteredDays()" :key="d.id">
+                  <tr class="border-t align-top" :class="d.is_today ? 'bg-emerald-50' : (d.status==='skipped' ? 'opacity-60' : '')">
+                    <td class="p-3 whitespace-nowrap">
+                      <div class="font-semibold" x-text="d.date_label"></div>
+                      <div class="text-xs text-slate-500" x-text="d.day + (d.is_today ? ' · Aaj' : '')"></div>
+                    </td>
+                    <td class="p-3 whitespace-pre-wrap min-w-[220px]" x-html="waFormat(d.tasks)"></td>
+                    <td class="p-3 whitespace-nowrap">
+                      <span class="pill" :class="statusClass(d.status)" x-text="dayStatusLabels[d.status] || d.status"></span>
+                      <span x-show="d.late" class="pill bg-amber-100 text-amber-800 normal-case" title="Maazrat wale message ke saath gaya">late 🙏</span>
+                      <div class="text-xs text-slate-500 mt-1" x-text="fmtTime(d.sent_at)"></div>
+                      <div class="text-xs text-rose-600 mt-1 max-w-[220px] whitespace-normal" x-show="d.error && d.status!=='sent'" x-text="d.error"></div>
+                    </td>
+                    <td class="p-3 whitespace-nowrap">
+                      <span class="pill" :class="statusClass(d.reminder_status)" x-text="dayStatusLabels[d.reminder_status] || d.reminder_status"></span>
+                      <div class="text-xs text-slate-500 mt-1" x-text="fmtTime(d.reminder_sent_at)"></div>
+                      <div class="text-xs text-rose-600 mt-1 max-w-[200px] whitespace-normal" x-show="d.reminder_error" x-text="d.reminder_error"></div>
+                    </td>
+                    <td class="p-3 text-right whitespace-nowrap">
+                      <button class="text-xs font-semibold text-brand-700 hover:underline" :disabled="d._sending" @click="sendDay(d, 'morning')"
+                        x-text="d.status==='sent' ? '↻ Dobara bhejo' : '➤ Abhi bhejo'"></button>
+                      <button x-show="d.is_today && d.status==='sent' && d.reminder_status!=='sent'" class="block ml-auto mt-1 text-xs font-semibold text-slate-600 hover:underline"
+                        :disabled="d._sending" @click="sendDay(d, 'reminder')">🌙 Reminder abhi</button>
+                    </td>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+            <div x-show="!filteredDays().length" class="p-10 text-center text-slate-500">Is filter mein koi din nahi.</div>
+          </div>
+        </div>
+      </div>
+    </template>
   </section>
 
   <!-- ================= CAMPAIGNS / REPORTS ================= -->
@@ -406,6 +750,15 @@
             <button class="btn btn-primary" @click="saveSettings(sForm)">Save settings</button>
             <button class="btn btn-ghost" @click="Object.assign(sForm,{min_delay_sec:8,max_delay_sec:15,batch_size:40,batch_pause_sec:180,daily_limit:500,max_retries:3})">Reset to safe defaults</button>
           </div>
+        </div>
+        <div class="card p-6">
+          <h2 class="font-bold text-lg mb-1">Study Planner – default time</h2>
+          <p class="text-sm text-slate-500 mb-5">Naya study plan banate waqt ye time pehle se bhara hota hai. Har student ka time us ke plan mein alag badal sakte hain. (Pakistan time)</p>
+          <div class="grid sm:grid-cols-2 gap-4">
+            <div><span class="label">☀️ Subah ka plan</span><input type="time" class="input" x-model="settings.planner_send_time" /></div>
+            <div><span class="label">🌙 Raat ka reminder</span><input type="time" class="input" x-model="settings.planner_reminder_time" /></div>
+          </div>
+          <div class="mt-5"><button class="btn btn-primary" @click="saveDefaultTimes({send_time: settings.planner_send_time, reminder_time: settings.planner_reminder_time})">Save default time</button></div>
         </div>
       </div>
 

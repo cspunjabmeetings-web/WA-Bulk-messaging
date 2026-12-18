@@ -1,4 +1,4 @@
-# WA Bulk Portal — v1.1
+# WA Bulk Portal — v1.2
 
 A small, production-style web portal for sending WhatsApp messages (text + optional image) to a list of numbers from a CSV/Excel file, using **[WasenderAPI](https://wasenderapi.com/api-docs)**. It runs on your own PC like a desktop app (opens in the browser) or on a server.
 
@@ -16,6 +16,19 @@ A small, production-style web portal for sending WhatsApp messages (text + optio
 - **Blocklist (do-not-contact list)**: add numbers that replied STOP or sent an abusive reply (typed in, imported from a file, or with the ⛔ Block button in the report). Blocked numbers are removed when a file is uploaded, and checked once more right before each message is sent
 - Optional **password login** (needed when it runs on a server)
 - **Test mode** (`WASENDER_MOCK=1`): try everything without sending real messages
+
+## Study Planner (v1.2)
+Send each student **that day's study work every morning** and a **reminder every night**, from a date-wise Excel sheet.
+- **One student = one sheet.** *Study Planner → New plan →* student name + WhatsApp number + upload the sheet.
+- **Template sheet**: *Study Planner → ⬇ Template sheet* gives a ready Excel (Date, Day, Subject, Topic, Task, Notes) with examples and an instructions tab.
+  Any extra column you add also appears in the message. Several tasks on one date = several rows; an empty Date cell means "same date as the row above" (merged cells work).
+  Dates like `18-12-2026`, `18/12/2026`, `2026-12-18`, `18 Dec 2026` and real Excel dates are all understood (day comes first, as in Pakistan).
+- **Time for each student**: morning time + night reminder time per plan. The default for new plans is set in *Settings → Study Planner – default time* (or with "make this the default" on the form). Times are Pakistan time (`TIMEZONE` in `.env`).
+- **Three editable messages** with a live WhatsApp preview and a test send: morning (`{name} {date} {day} {tasks}` + any column), night reminder, and the "sorry" message.
+- **If the portal was off** on some days: at the next send time (or as soon as it starts, if that time has passed) the student gets **one message with an apology, the missed days' work and today's work**. At most 7 missed days are included (older ones are marked *missed*). A missed night reminder is not sent the next day.
+- **Pause / Resume** (days that passed during a pause are skipped, with no apology), **Edit**, **upload a new sheet** (today and future dates are replaced, history stays), **Send now / Send again** for any day, **Report CSV**.
+- Uses the same safety as campaigns: blocklist check, random delay between students, 429 waits and retries.
+- ⚠️ Messages only go out **while the portal is running** (PC on, `run.bat` open). For sending that never stops, run it on a server/VPS.
 
 ## Quick start (Windows)
 1. Install **Python 3.11+** from python.org. Tick "Add Python to PATH" during install.
@@ -41,14 +54,17 @@ Linux/Mac: `./run.sh`. Manual start: `pip install -r requirements.txt && python 
 app/
   main.py                  FastAPI app, login middleware, static files
   config.py                .env settings
-  db.py, models.py         SQLite + tables (campaigns, recipients, settings)
+  db.py, models.py         SQLite + tables (campaigns, recipients, settings, study_plans, plan_days)
   api/routes.py            REST API used by the UI
+  api/planner_routes.py    REST API of the Study Planner tab
   services/
     wasender.py            WasenderAPI client (+ mock client)
     contacts.py            CSV/Excel reading, number cleaning, {placeholders}
     campaign_runner.py     background sender: delays, 429, retries, pause/resume
     settings_store.py      API key and speed settings (saved in the DB)
     blocklist.py           do-not-contact list helpers
+    planner.py             study-plan sheet reading, date parsing, messages, template sheet
+    planner_scheduler.py   background loop: morning plan, night reminder, "sorry" catch-up
 static/                    index.html, app.js, login.html, vendor/ (alpine, css)
 frontend/                  Tailwind source (rebuild only if you change the UI classes)
 ```
@@ -73,6 +89,7 @@ No tool can promise that WhatsApp will never restrict a number. WasenderAPI conn
 - If you put the portal on a server: set `PORTAL_PASSWORD` and `SECRET_KEY`, and use HTTPS (Nginx/Caddy).
 
 ## Changelog
+- **1.2** Study Planner tab: date-wise plan per student, morning message + night reminder, apology catch-up after downtime, template sheet, default times in Settings
 - **1.1** Blocklist tab, 'Skipped' count in reports, phone search accepts 03xx format, uvicorn without extras (Python 3.15 install fix)
 - **1.0** First release
 
