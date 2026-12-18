@@ -1,0 +1,184 @@
+# Study Planner — Specification (v1.2)
+
+This document describes how the feature behaves today. Code: `app/services/planner.py`,
+`app/services/planner_scheduler.py`, `app/api/planner_routes.py`, the planner section of
+`static/index.html` and `static/app.js`.
+
+## 1. Terms
+- **Plan**: one student + one sheet (`StudyPlan`).
+- **Day**: all rows of one date in that sheet (`PlanDay`). One day gives one morning message and one reminder.
+- **Local time**: the `TIMEZONE` env value (default `Asia/Karachi`). If the tz database is missing,
+  fixed UTC+5 is used. All send times are local time.
+
+## 2. Sheet format
+- `.xlsx`, `.xls` or `.csv`. Only the **first worksheet** is read. Row 1 is the header.
+- **Date column**: a header containing `date`, `tareekh`, `tarikh` or `تاریخ` wins. Otherwise the
+  column whose values parse as dates most often is used. A column must score at least 0.5, or the
+  upload is rejected. The user can pick another column in the preview.
+- **Accepted dates** (day first): real Excel dates, Excel serial numbers (30000–80000), `18-12-2026`,
+  `18/12/2026`, `18.12.2026`, two-digit years, `2026-12-18`, `2026/12/18`, `18 Dec 2026`,
+  `18 December 2026`, `18-Dec-26`, `Dec 18 2026`, and the same with a weekday word
+  (`Friday, 18 Dec 2026`) or an ordinal (`18th`).
+- **Empty date cell**: same date as the row above (merged cells). An empty date with no date above,
+  and an unparseable date, are listed as invalid rows.
+- **Task columns**: every column except the date column and day-name columns (`day`, `days`, `din`,
+  `weekday`, `week day`, `دن`). Columns with no header are used only if they contain something.
+  Extra user columns are included automatically.
+- Rows with no task content are ignored. A date with no task content is not created.
+
+### Template sheet (`GET /api/planner/template.xlsx`)
+- Sheet "Study Plan": columns `Date | Day | Subject | Topic | Task | Notes`. There are 6 example rows
+  over 4 dates, starting tomorrow, with the first date having 2 rows. Date cells use `DD-MM-YYYY`
+  with date validation. `Day` is the formula `TEXT(A,"dddd")`. Formatting covers rows 2–200, and
+  the header row is frozen.
+- Sheet "Instructions": how to fill it in, in Roman Urdu.
+
+## 3. Message formatting
+`format_tasks(rows, columns)` builds the `{tasks}` text:
+- For each row, the non-note values in column order: the first is **bold**, the second comes after
+  ` – `, and the rest are on indented lines.
+- Note columns (`note(s)`, `remark(s)`, `hint(s)`, `tip(s)`, `comment(s)`) are shown as `📝 value`.
+- With 2 or more rows the list is numbered (`1.`, `2.`). A single row is not numbered.
+
+### Templates (editable per plan, max 3000 chars; an empty template means the default)
+| Template | Placeholders |
+|---|---|
+| Morning | `{name}` `{date}` (DD-MM-YYYY) `{day}` (English weekday) `{tasks}`, plus any task column (value from the first row of that date) |
+| Reminder | same as morning |
+| Apology (catch-up) | `{name}` `{missed_count}` `{missed_tasks}` `{today_tasks}` |
+
+- `{missed_tasks}` holds one block per missed date, headed `📌 *Pichla kaam – <date> (<day>)*`.
+- `{today_tasks}` is either `📅 *Aaj ka kaam – <date> (<day>)*` with today's tasks, or
+  "Aaj ke liye koi naya kaam nahi hai."
+- Placeholders are case-insensitive. Unknown placeholders are left as they are.
+- A message longer than 4000 characters is split at blank lines (then hard-split) into several
+  messages sent 3–6 s apart.
+
+## 4. Data model
+`study_plans`: `id, student_name, phone (E.164), raw_phone, send_time (HH:MM), reminder_time (HH:MM),
+message_template, reminder_template, catchup_template, task_columns (JSON), source_filename,
+status (active|paused|completed), last_error, created_at`.
+
+`plan_days`: `id, plan_id (FK, cascade), day (date), rows (JSON list of {column: value}),
+status, attempts, late (bool), message_id, error, sent_at, reminder_status, reminder_error,
+reminder_sent_at`. There is a unique constraint on `(plan_id, day)`.
+
+Day status values (used for both `status` and `reminder_status`):
+
+| Value | Meaning |
+|---|---|
+| `pending` | not sent yet |
+| `sent` | delivered to WasenderAPI |
+| `failed` | gave up (non-retryable error, or retries used up); can be sent by hand |
+| `skipped` | date before the plan was created, plan was paused, number blocklisted, or a reminder no longer relevant |
+| `missed` | portal was off longer than the catch-up window, or a reminder whose day has passed |
+
+## 5. Plan lifecycle
+- **Create**: the phone must be valid; `reminder_time` must be later than `send_time`; the sheet must
+  have at least one date today or later. Past dates are stored as `skipped` ("Plan banne se pehle ki
+  date"). The status becomes `active`. The uploaded temp file is deleted.
+- **Pause**: `active` → `paused`. Nothing is sent.
+- **Resume**: `paused` → `active`. Pending days before today become `skipped` ("Plan pause tha"),
+  so no apology is sent for an intentional pause.
+- **Edit**: name, phone, times and templates. The same time rule applies.
+- **Replace sheet**: dates from today onward are replaced by the new sheet, except a day already
+  `sent` (that one is kept along with its reminder). Past days stay as they are. The new sheet must
+  contain a date today or later. A `completed` plan becomes `active` again.
+- **Complete**: automatically, when no day has `status` or `reminder_status` equal to `pending`.
+- **Delete**: removes the plan and all its days.
+
+## 6. Scheduler rules
+The loop runs every **30 s**. Per tick:
+
+1. Every `pending` reminder of a date before today becomes `missed`. Reminders are never sent late.
+2. If there is no API key and mock mode is off, nothing is sent and days stay pending.
+3. Each `active` plan is processed in turn, under that plan's lock. A plan that just failed waits
+   **3 min** before the next try.
+
+### Morning (when local time ≥ `send_time`)
+Due days are the `pending` days with a date ≤ today.
+- If none are due, nothing is sent.
+- If only today is due, the **morning template** is sent.
+- If earlier dates are due too, **one apology message** is sent with the missed days (oldest first)
+  plus today's work, if there is any.
+  - At most **7** missed days are included. Older ones become `missed` with no message.
+  - Days sent this way get `late = true`, and their reminder becomes `skipped`.
+- If the number is blocklisted, all due days become `skipped`.
+
+### Night (when local time ≥ `reminder_time`)
+A reminder goes out only if today's day is `sent`, its reminder is `pending`, the number is not
+blocked, and **at least 60 min** have passed since the morning message.
+
+### Between students
+After a plan that sent something, the scheduler waits a random delay between Settings
+min_delay and max_delay.
+
+### Errors
+| Error | Effect |
+|---|---|
+| 401 / 403 (session or API key) | Day stays `pending`; `last_error` is set; retried after the backoff |
+| 429 | Wait `retry_after` (+0.5–2 s) and retry, up to 3 times per part |
+| Network / 5xx | `attempts += 1`; once attempts > Settings `max_retries` → `failed` (reminder `skipped`) |
+| Other 4xx (e.g. number not on WhatsApp) | `failed` at once; reminder `skipped` |
+| Reminder error | Non-retryable → reminder `failed`; otherwise the error is kept and retried next tick |
+
+A successful send clears `last_error`.
+
+### Manual send (`POST /api/planner/days/{id}/send?kind=morning|reminder`)
+- Sends the normal morning or reminder text for that date right away, under the plan lock.
+- It is refused for a blocklisted number.
+- A morning send marks the day `sent` (with `late = false`). If the date is today, a `skipped` or
+  `failed` reminder goes back to `pending`, and a `completed` plan becomes `active` again.
+
+## 7. API (`/api/planner`)
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/template.xlsx` | download the template sheet |
+| GET | `/defaults` | default templates, placeholders, timezone, catch-up limit |
+| POST | `/preview` | upload a sheet (`file`, optional `date_column`) → summary + days |
+| POST | `/preview/{upload_id}` | re-parse with another `date_column` |
+| POST | `/render` | the 3 messages for a preview (`upload_id` or `plan_id`, name, templates) |
+| POST | `/plans` | create a plan |
+| GET | `/plans` | list plans with stats and the next message |
+| GET | `/plans/{id}` | plan detail with all days |
+| PUT | `/plans/{id}` | edit |
+| POST | `/plans/{id}/pause`, `/plans/{id}/resume` | pause / resume |
+| POST | `/plans/{id}/replace-sheet` | upload a new sheet for the same student |
+| POST | `/days/{id}/send` | send now (`kind=morning` or `reminder`) |
+| DELETE | `/plans/{id}` | delete |
+| GET | `/plans/{id}/report.csv` | per-day report (UTF-8 BOM, opens in Excel) |
+| GET | `/status` | active plan count, local time, last scheduler tick |
+
+Settings: `PUT /api/settings` accepts `planner_send_time` and `planner_reminder_time`
+(HH:MM, defaults 07:00 / 21:00).
+
+## 8. UI
+- **List**: one card per plan with name, status, number, date range, times, the next message
+  (or last error) and progress; buttons Template sheet, Refresh, New plan. A banner warns that the
+  portal must be running.
+- **New plan**: (1) name and number → (2) upload the sheet, with stats, date column, task columns,
+  invalid rows and a per-day table → (3) times, with "make this the default" → (4) three templates
+  with placeholder chips and Default buttons. On the right, a WhatsApp-style preview
+  (Morning / Night / Apology tabs), a test send of the shown preview, and **Activate**.
+- **Detail**: actions Pause/Resume, Edit, New sheet, Report, Delete. It shows stats, progress,
+  filters (all / upcoming / sent / failed+missed / skipped) and a day table with tasks, morning
+  status (late 🙏 badge, time, error) and reminder status, plus Send now / Send again and
+  "Reminder abhi" for today. It refreshes every 20 s.
+- **Settings**: a "Study Planner – default time" card.
+
+## 9. Constants
+| Name | Value | Where |
+|---|---|---|
+| `TICK_SECONDS` | 30 | planner_scheduler.py |
+| `MAX_CATCHUP_DAYS` | 7 | planner_scheduler.py |
+| `REMINDER_GAP` | 60 min | planner_scheduler.py |
+| `ERROR_BACKOFF` | 3 min | planner_scheduler.py |
+| `WHATSAPP_LIMIT` | 4000 chars | planner.py |
+| Template max length | 3000 chars | planner_routes.py |
+
+## 10. Known limitations
+- Nothing is sent while the portal is not running.
+- Day names are in English; dates are always day-first (`12/01/2027` means 12 January).
+- The planner has no daily limit of its own; the volume is 2 messages per student per day.
+- A crash between "sent to WhatsApp" and "saved in DB" could resend that one message after a restart
+  (very rare).
