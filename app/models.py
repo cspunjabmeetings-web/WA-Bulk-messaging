@@ -132,6 +132,11 @@ class StudyPlan(Base):
     status: Mapped[str] = mapped_column(String(20), default=PlanStatus.ACTIVE.value)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # final exam date: every message ends with "paper shuru hone mein X din baqi hain"
+    exam_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # the student confirmed they saved our number (WhatsApp policy: message only people who know us)
+    number_saved: Mapped[bool] = mapped_column(Boolean, default=False)
+    number_saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     days: Mapped[list["PlanDay"]] = relationship(
         back_populates="plan", cascade="all, delete-orphan", order_by="PlanDay.day"

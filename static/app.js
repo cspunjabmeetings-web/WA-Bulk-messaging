@@ -44,7 +44,8 @@ function portal() {
     pView: 'list', plans: [], plan: null, pDefaults: { placeholders: {} },
     pUpload: null, pDateCol: '', pUploading: false, pCreating: false, pTesting: false, pTestPhone: '',
     pForm: {}, pRendered: {}, pPreviewKind: 'message', pRenderTimer: null, pPoller: null,
-    pEdit: null, pDayFilter: '',
+    pEdit: null, pDayFilter: '', pPlanFilter: '',
+    planFilters: [{ id: '', label: 'Sab' }, { id: 'not_saved', label: '⚠️ Number save nahi kiya' }, { id: 'saved', label: '✅ Number saved' }],
     pToday: null, pJob: null, pJobHidden: false, pJobPoller: null,
     bulkLabels: { sent: '✅ Bhej diya', catchup: '✅ Maazrat + pichla aur aaj ka kaam', already: '☑️ Pehle mil chuka',
                   blocked: '⛔ Blocklist – nahi bheja', failed: '❌ Failed', nothing: '— Aaj koi kaam nahi',
@@ -335,7 +336,8 @@ function portal() {
       this.closePlan();
       this.pUpload = null; this.pDateCol = ''; this.pRendered = {}; this.pPreviewKind = 'message';
       this.pForm = {
-        student_name: '', phone: '',
+        student_name: '', phone: '', number_saved: false,
+        exam_date: localStorage.getItem('planner_last_exam_date') || '',
         send_time: this.settings.planner_send_time || '07:00', reminder_time: this.settings.planner_reminder_time || '21:00',
         message_template: this.pDefaults.message_template || '', reminder_template: this.pDefaults.reminder_template || '',
         catchup_template: this.pDefaults.catchup_template || '',
@@ -368,7 +370,7 @@ function portal() {
       clearTimeout(this.pRenderTimer);
       this.pRenderTimer = setTimeout(async () => {
         const f = this.pEdit || this.pForm;
-        const body = { student_name: f.student_name, message_template: f.message_template,
+        const body = { student_name: f.student_name, exam_date: f.exam_date || null, message_template: f.message_template,
                        reminder_template: f.reminder_template, catchup_template: f.catchup_template };
         if (this.pEdit) body.plan_id = this.plan.id;
         else if (this.pUpload) { body.upload_id = this.pUpload.upload_id; body.date_column = this.pDateCol; }
@@ -422,7 +424,9 @@ function portal() {
       this.pCreating = true;
       try {
         const p = await api('/api/planner/plans', jsonOpts('POST', {
-          ...this.pForm, upload_id: this.pUpload.upload_id, date_column: this.pDateCol, filename: this.pUpload.filename || '' }));
+          ...this.pForm, exam_date: this.pForm.exam_date || null,
+          upload_id: this.pUpload.upload_id, date_column: this.pDateCol, filename: this.pUpload.filename || '' }));
+        if (this.pForm.exam_date) localStorage.setItem('planner_last_exam_date', this.pForm.exam_date);
         this.toast(`${p.student_name} ka study plan active ho gaya ✅`);
         this.pUpload = null;
         this.openPlan(p.id);
@@ -472,14 +476,48 @@ function portal() {
     startEdit() {
       const p = this.plan;
       this.pEdit = { student_name: p.student_name, phone: p.raw_phone || p.phone, send_time: p.send_time, reminder_time: p.reminder_time,
+                     exam_date: p.exam_date || '',
                      message_template: p.message_template, reminder_template: p.reminder_template, catchup_template: p.catchup_template };
       this.pPreviewKind = 'message';
       this.renderPlan(0);
     },
     async saveEdit() {
       if (this.pEdit.reminder_time <= this.pEdit.send_time) return this.toast('Reminder ka time subah ke time ke baad hona chahiye', 'error');
-      try { this.plan = await api(`/api/planner/plans/${this.plan.id}`, jsonOpts('PUT', this.pEdit)); this.pEdit = null; this.toast('Plan update ho gaya ✅'); }
+      try { this.plan = await api(`/api/planner/plans/${this.plan.id}`, jsonOpts('PUT', { ...this.pEdit, exam_date: this.pEdit.exam_date || null }));
+            this.pEdit = null; this.toast('Plan update ho gaya ✅'); }
       catch (e) { this.toast(e.message, 'error'); }
+    },
+    // ✅ "number saved" tick (WhatsApp policy: only message students who saved our number)
+    async toggleSaved(p) {
+      const value = !p.number_saved;
+      try {
+        const r = await api(`/api/planner/plans/${p.id}/saved`, jsonOpts('POST', { number_saved: value }));
+        p.number_saved = r.number_saved; p.number_saved_at = r.number_saved_at;
+        if (this.plan && this.plan.id === p.id) Object.assign(this.plan, r);
+        const row = this.plans.find(x => x.id === p.id); if (row && row !== p) Object.assign(row, r);
+        this.toast(value ? `${p.student_name}: number saved ✅` : `${p.student_name}: number save nahi kiya`);
+        this.loadToday();
+      } catch (e) { this.toast(e.message, 'error'); }
+    },
+    filteredPlans() {
+      const f = this.pPlanFilter;
+      if (f === 'saved') return this.plans.filter(p => p.number_saved);
+      if (f === 'not_saved') return this.plans.filter(p => !p.number_saved);
+      return this.plans;
+    },
+    examLabel(e) {
+      if (!e) return '';
+      if (e.days_left > 1) return `⏳ Paper mein ${e.days_left} din baqi (kul ${e.total_days}) · ${e.date_label}`;
+      if (e.days_left === 1) return `⏳ Kal se paper · ${e.date_label}`;
+      if (e.days_left === 0) return `🎯 Aaj se paper · ${e.date_label}`;
+      return `Exam guzar gaya (${e.date_label})`;
+    },
+    examPreview(iso) {
+      if (!iso) return '';
+      const today = new Date(); today.setHours(0, 0, 0, 0);
+      const [y, m, d] = iso.split('-').map(Number);
+      const left = Math.round((new Date(y, m - 1, d) - today) / 86400000);
+      return left < 0 ? 'Ye date guzar chuki hai' : `Aaj se ${left} din baqi`;
     },
     filteredDays() {
       const days = this.plan?.days || [], f = this.pDayFilter;

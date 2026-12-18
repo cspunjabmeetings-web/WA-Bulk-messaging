@@ -193,10 +193,11 @@ DEFAULT_CATCHUP_TEMPLATE = (
     "{today_tasks}\n\n"
     "Pichla kaam bhi jald mukammal kar lein. Allah aap ko kamyab kare! 💪"
 )
+COUNTDOWN_KEYS = ["countdown", "days_left", "total_days", "exam_date"]
 PLACEHOLDER_HELP = {
-    "message": ["name", "date", "day", "tasks"],
-    "reminder": ["name", "date", "day", "tasks"],
-    "catchup": ["name", "missed_count", "missed_tasks", "today_tasks"],
+    "message": ["name", "date", "day", "tasks", *COUNTDOWN_KEYS],
+    "reminder": ["name", "date", "day", "tasks", *COUNTDOWN_KEYS],
+    "catchup": ["name", "missed_count", "missed_tasks", "today_tasks", *COUNTDOWN_KEYS],
 }
 WHATSAPP_LIMIT = 4000  # WhatsApp allows 4096; keep a little room
 
@@ -223,23 +224,73 @@ def format_tasks(rows: list[dict], columns: list[str]) -> str:
                      for n, lines in enumerate(blocks, start=1))
 
 
-def _vars(name: str, d: date, rows: list[dict], columns: list[str]) -> dict:
+# ------------------------------------------------------------------ exam countdown
+@dataclass(frozen=True)
+class Exam:
+    """Final exam date of a plan. `start` = first day of the plan, so "kul X din" is the whole prep time."""
+    date: date
+    start: date
+
+    def days_left(self, on: date) -> int:
+        return (self.date - on).days
+
+    def total_days(self, on: date) -> int:
+        return max((self.date - self.start).days, self.days_left(on), 0)
+
+
+def countdown_line(exam: Exam | None, on: date) -> str:
+    if not exam:
+        return ""
+    left = exam.days_left(on)
+    if left > 1:
+        return (f"⏳ *Paper shuru hone mein {left} din baqi hain*\n"
+                f"(kul {exam.total_days(on)} din mein se · Exam: {fmt_date(exam.date)})")
+    if left == 1:
+        return "⏳ *Kal se aap ke paper shuru hain!* Aaj achhi tarah revision kar lein. 🤲"
+    if left == 0:
+        return "🎯 *Aaj se aap ke paper shuru hain* – Best of luck! 🤲"
+    return ""   # exam is over: no countdown
+
+
+def countdown_vars(exam: Exam | None, on: date) -> dict:
+    if not exam:
+        return {k: "" for k in COUNTDOWN_KEYS}
+    left = exam.days_left(on)
+    return {"countdown": countdown_line(exam, on), "days_left": str(max(left, 0)),
+            "total_days": str(exam.total_days(on)), "exam_date": fmt_date(exam.date)}
+
+
+def _finish(template: str, variables: dict) -> str:
+    """Fill the template; the countdown goes at the end unless the template places {countdown} itself."""
+    text = render_message(template, variables)
+    line = variables.get("countdown", "")
+    if line and "{countdown}" not in template.lower():
+        text = f"{text}\n\n{line}"
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _vars(name: str, d: date, rows: list[dict], columns: list[str], exam: Exam | None) -> dict:
     variables = dict(rows[0]) if rows else {}      # {Subject}, {Topic}... = first row of the date
     variables.update({"name": name, "date": fmt_date(d), "day": day_name(d),
-                      "tasks": format_tasks(rows, columns)})
+                      "tasks": format_tasks(rows, columns), **countdown_vars(exam, d)})
     return variables
 
 
-def render_day(template: str, name: str, d: date, rows: list[dict], columns: list[str]) -> str:
-    return render_message(template or DEFAULT_MESSAGE_TEMPLATE, _vars(name, d, rows, columns))
+def render_day(template: str, name: str, d: date, rows: list[dict], columns: list[str],
+               exam: Exam | None = None) -> str:
+    template = template or DEFAULT_MESSAGE_TEMPLATE
+    return _finish(template, _vars(name, d, rows, columns, exam))
 
 
-def render_reminder(template: str, name: str, d: date, rows: list[dict], columns: list[str]) -> str:
-    return render_message(template or DEFAULT_REMINDER_TEMPLATE, _vars(name, d, rows, columns))
+def render_reminder(template: str, name: str, d: date, rows: list[dict], columns: list[str],
+                    exam: Exam | None = None) -> str:
+    template = template or DEFAULT_REMINDER_TEMPLATE
+    return _finish(template, _vars(name, d, rows, columns, exam))
 
 
 def render_catchup(template: str, name: str, missed: list[tuple[date, list[dict]]],
-                   today: tuple[date, list[dict]] | None, columns: list[str]) -> str:
+                   today: tuple[date, list[dict]] | None, columns: list[str],
+                   exam: Exam | None = None, on: date | None = None) -> str:
     missed_blocks = "\n\n".join(f"📌 *Pichla kaam – {fmt_date(d)} ({day_name(d)})*\n{format_tasks(rows, columns)}"
                                 for d, rows in missed)
     if today:
@@ -247,11 +298,11 @@ def render_catchup(template: str, name: str, missed: list[tuple[date, list[dict]
         today_block = f"📅 *Aaj ka kaam – {fmt_date(d)} ({day_name(d)})*\n{format_tasks(rows, columns)}"
     else:
         today_block = "📅 Aaj ke liye koi naya kaam nahi hai."
-    text = render_message(template or DEFAULT_CATCHUP_TEMPLATE, {
+    on = on or (today[0] if today else max(d for d, _ in missed))
+    return _finish(template or DEFAULT_CATCHUP_TEMPLATE, {
         "name": name, "missed_count": str(len(missed)),
-        "missed_tasks": missed_blocks, "today_tasks": today_block,
+        "missed_tasks": missed_blocks, "today_tasks": today_block, **countdown_vars(exam, on),
     })
-    return re.sub(r"\n{3,}", "\n\n", text)
 
 
 def split_message(text: str, limit: int = WHATSAPP_LIMIT) -> list[str]:
@@ -337,6 +388,9 @@ def build_template_xlsx(start: date) -> bytes:
         ("5. Aap naye columns bhi bana sakte hain (maslan 'Pages'), wo bhi message mein aa jayenge.", False),
         ("6. Hari (green) example rows delete kar ke apna plan likhein.", False),
         ("7. Portal mein: Study Planner > New plan > student ka naam + number > ye sheet upload karein.", False),
+        ("", False),
+        ("8. Portal mein final paper ki date bhi daal dein: har message ke aakhir mein", False),
+        ("   'Paper shuru hone mein X din baqi hain (kul Y din mein se)' aayega.", False),
         ("", False),
         ("Har din subah student ko us din ka kaam WhatsApp par jayega, aur raat ko reminder.", False),
         ("Agar portal kisi din band raha to agle din maazrat ke saath pichla aur aaj ka kaam dono jayenge.", False),

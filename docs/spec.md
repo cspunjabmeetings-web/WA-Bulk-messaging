@@ -1,4 +1,4 @@
-# Study Planner — Specification (v1.2)
+# Study Planner — Specification (v1.3)
 
 This document describes how the feature behaves today. Code: `app/services/planner.py`,
 `app/services/planner_scheduler.py`, `app/api/planner_routes.py`, the planner section of
@@ -46,6 +46,17 @@ This document describes how the feature behaves today. Code: `app/services/plann
 | Morning | `{name}` `{date}` (DD-MM-YYYY) `{day}` (English weekday) `{tasks}`, plus any task column (value from the first row of that date) |
 | Reminder | same as morning |
 | Apology (catch-up) | `{name}` `{missed_count}` `{missed_tasks}` `{today_tasks}` |
+| All three (v1.3) | `{countdown}` `{days_left}` `{total_days}` `{exam_date}` (empty when the plan has no exam date) |
+
+### Exam countdown (v1.3)
+- `exam_date` is optional per plan. It must be today or later when it is set.
+- `total_days = exam_date − first day of the plan`. `days_left = exam_date − the message's date`
+  (today for the catch-up message).
+- Countdown line: `days_left > 1` gives `⏳ *Paper shuru hone mein N din baqi hain*` followed by
+  `(kul T din mein se · Exam: DD-MM-YYYY)`. A value of 1 gives "Kal se aap ke paper shuru hain!",
+  0 gives "Aaj se aap ke paper shuru hain – Best of luck!", and below 0 there is no line.
+- The line is added after a blank line at the end of the morning, reminder and catch-up messages,
+  unless the template contains `{countdown}`, in which case it is placed there instead.
 
 - `{missed_tasks}` holds one block per missed date, headed `📌 *Pichla kaam – <date> (<day>)*`.
 - `{today_tasks}` is either `📅 *Aaj ka kaam – <date> (<day>)*` with today's tasks, or
@@ -57,7 +68,11 @@ This document describes how the feature behaves today. Code: `app/services/plann
 ## 4. Data model
 `study_plans`: `id, student_name, phone (E.164), raw_phone, send_time (HH:MM), reminder_time (HH:MM),
 message_template, reminder_template, catchup_template, task_columns (JSON), source_filename,
-status (active|paused|completed), last_error, created_at`.
+status (active|paused|completed), last_error, created_at, exam_date (date, null), number_saved (bool),
+number_saved_at`. `init_db()` adds the v1.3 columns to an existing database (`ALTER TABLE … ADD COLUMN`).
+
+`number_saved` is a marker only: the admin ticks it when the student confirms they saved the
+sender's number (WhatsApp policy). Sending does not depend on it.
 
 `plan_days`: `id, plan_id (FK, cascade), day (date), rows (JSON list of {column: value}),
 status, attempts, late (bool), message_id, error, sent_at, reminder_status, reminder_error,
@@ -155,14 +170,15 @@ A successful send clears `last_error`.
 | POST | `/plans` | create a plan |
 | GET | `/plans` | list plans with stats and the next message |
 | GET | `/plans/{id}` | plan detail with all days |
-| PUT | `/plans/{id}` | edit |
+| PUT | `/plans/{id}` | edit (also `exam_date`, where `null` removes it, and `number_saved`) |
+| POST | `/plans/{id}/saved` | `{"number_saved": true\|false}`, the quick ✅ tick |
 | POST | `/plans/{id}/pause`, `/plans/{id}/resume` | pause / resume |
 | POST | `/plans/{id}/replace-sheet` | upload a new sheet for the same student |
 | POST | `/days/{id}/send` | send now (`kind=morning` or `reminder`) |
 | DELETE | `/plans/{id}` | delete |
 | GET | `/plans/{id}/report.csv` | per-day report (UTF-8 BOM, opens in Excel) |
 | GET | `/status` | active plan count, local time, last scheduler tick |
-| GET | `/today` | today's counts for the buttons + last bulk job |
+| GET | `/today` | today's counts for the buttons (incl. `not_saved`) + last bulk job |
 | POST | `/send-all?kind=morning\|reminder` | send to every active student now (background job) |
 | GET | `/send-all` | progress / result of the bulk job |
 | POST | `/send-all/stop` | stop the bulk job after the current student |

@@ -4,7 +4,7 @@ from __future__ import annotations
 import csv
 import io
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
@@ -18,7 +18,7 @@ from app.db import get_db
 from app.models import DayStatus, PlanDay, PlanStatus, StudyPlan
 from app.services import blocklist, planner, settings_store
 from app.services.contacts import ContactFileError, normalize_phone
-from app.services.planner_scheduler import scheduler
+from app.services.planner_scheduler import plan_exam, scheduler
 from app.services.settings_store import TIME_RE
 from app.services.wasender import WasenderError
 
@@ -90,6 +90,9 @@ def _plan_dict(db: Session, plan: StudyPlan, with_days: bool = False) -> dict:
         "today": {"status": todays.status, "reminder_status": todays.reminder_status} if todays else None,
         "next": _next_message(plan, days, today),
         "blocked": blocklist.is_blocked(db, plan.phone),
+        "number_saved": bool(plan.number_saved), "number_saved_at": _iso(plan.number_saved_at),
+        "exam_date": plan.exam_date.isoformat() if plan.exam_date else None,
+        "exam": _exam_info(plan, today),
     }
     if with_days:
         data["days"] = [{
@@ -172,11 +175,31 @@ def repreview_sheet(upload_id: str, date_column: str = Form(...)):
     return {"upload_id": upload_id, **_sheet(upload_id, date_column).summary(planner.local_now().date())}
 
 
+def _exam_info(plan: StudyPlan, today: date) -> dict | None:
+    exam = plan_exam(plan)
+    if not exam:
+        return None
+    return {"days_left": exam.days_left(today), "total_days": exam.total_days(today),
+            "date_label": planner.fmt_date(exam.date)}
+
+
+def _check_exam(value: date | None) -> None:
+    if value and value < planner.local_now().date():
+        raise HTTPException(422, "Exam ki date guzar chuki hai. Aaj ya aage ki date chunein.")
+
+
+def _set_saved(plan: StudyPlan, value: bool) -> None:
+    if bool(plan.number_saved) != value:
+        plan.number_saved = value
+        plan.number_saved_at = datetime.now(timezone.utc) if value else None
+
+
 class RenderIn(BaseModel):
     upload_id: str | None = None
     plan_id: int | None = None
     date_column: str | None = None
     student_name: str = ""
+    exam_date: date | None = None
     message_template: str = ""
     reminder_template: str = ""
     catchup_template: str = ""
@@ -199,14 +222,16 @@ def render_preview(body: RenderIn, db: Session = Depends(get_db)):
     upcoming = [d for d in ordered if d >= today] or ordered
     first = upcoming[0]
     name = body.student_name.strip() or "Student"
+    exam = planner.Exam(date=body.exam_date, start=min(ordered[0], body.exam_date)) if body.exam_date else None
     # sample for the "sorry" message: the day before the first upcoming day, as if it was missed
     missed_day = next((d for d in reversed(ordered) if d < first), None)
     missed = [(missed_day, days[missed_day])] if missed_day else [(first - timedelta(days=1), days[first])]
     return {
         "date": first.isoformat(),
-        "message": planner.render_day(body.message_template, name, first, days[first], columns),
-        "reminder": planner.render_reminder(body.reminder_template, name, first, days[first], columns),
-        "catchup": planner.render_catchup(body.catchup_template, name, missed, (first, days[first]), columns),
+        "message": planner.render_day(body.message_template, name, first, days[first], columns, exam=exam),
+        "reminder": planner.render_reminder(body.reminder_template, name, first, days[first], columns, exam=exam),
+        "catchup": planner.render_catchup(body.catchup_template, name, missed, (first, days[first]), columns,
+                                          exam=exam),
     }
 
 
@@ -217,6 +242,8 @@ class PlanIn(_Times):
     filename: str = ""
     student_name: str = Field(..., min_length=1, max_length=200)
     phone: str = Field(..., min_length=5, max_length=64)
+    exam_date: date | None = None
+    number_saved: bool = False
     message_template: str = ""
     reminder_template: str = ""
     catchup_template: str = ""
@@ -247,6 +274,7 @@ def _clean_templates(body) -> dict:
 @router.post("/plans")
 def create_plan(body: PlanIn, db: Session = Depends(get_db)):
     _check_times(body.send_time, body.reminder_time)
+    _check_exam(body.exam_date)
     phone = _clean_phone(body.phone)
     sheet = _sheet(body.upload_id, body.date_column)
     today = planner.local_now().date()
@@ -255,7 +283,8 @@ def create_plan(body: PlanIn, db: Session = Depends(get_db)):
     plan = StudyPlan(student_name=body.student_name.strip(), phone=phone, raw_phone=body.phone.strip(),
                      send_time=body.send_time, reminder_time=body.reminder_time,
                      task_columns=sheet.task_columns, source_filename=body.filename[:300],
-                     **_clean_templates(body))
+                     exam_date=body.exam_date, **_clean_templates(body))
+    _set_saved(plan, body.number_saved)
     db.add(plan)
     db.flush()
     _add_days(db, plan, sheet, today)
@@ -280,6 +309,8 @@ class PlanUpdate(BaseModel):
     phone: str | None = None
     send_time: str | None = None
     reminder_time: str | None = None
+    exam_date: date | None = None        # send null to remove the countdown
+    number_saved: bool | None = None
     message_template: str | None = None
     reminder_template: str | None = None
     catchup_template: str | None = None
@@ -295,11 +326,29 @@ def update_plan(plan_id: int, body: PlanUpdate, db: Session = Depends(get_db)):
         plan.student_name = body.student_name.strip()
     if body.phone and body.phone.strip() != plan.raw_phone:
         plan.phone, plan.raw_phone = _clean_phone(body.phone), body.phone.strip()
+    if "exam_date" in body.model_fields_set and body.exam_date != plan.exam_date:
+        _check_exam(body.exam_date)
+        plan.exam_date = body.exam_date
+    if body.number_saved is not None:
+        _set_saved(plan, body.number_saved)
     for key, value in _clean_templates(body).items():
         setattr(plan, key, value)
     db.commit()
     scheduler.clear_backoff(plan_id)
     return _plan_dict(db, plan, with_days=True)
+
+
+class SavedIn(BaseModel):
+    number_saved: bool
+
+
+@router.post("/plans/{plan_id}/saved")
+def mark_saved(plan_id: int, body: SavedIn, db: Session = Depends(get_db)):
+    """The quick ✅ tick: the student confirmed they saved our number."""
+    plan = _get_plan(db, plan_id)
+    _set_saved(plan, body.number_saved)
+    db.commit()
+    return {"id": plan.id, "number_saved": bool(plan.number_saved), "number_saved_at": _iso(plan.number_saved_at)}
 
 
 @router.post("/plans/{plan_id}/pause")
@@ -419,9 +468,10 @@ def today_summary(db: Session = Depends(get_db)):
     """What the two buttons would do right now: how many students still need today's plan / reminder."""
     today = planner.local_now().date()
     counts = {"active": 0, "morning_due": 0, "catchup_due": 0, "morning_sent": 0, "morning_failed": 0, "no_work": 0,
-              "reminder_ready": 0, "reminder_sent": 0, "blocked": 0}
+              "reminder_ready": 0, "reminder_sent": 0, "blocked": 0, "not_saved": 0}
     for plan in db.scalars(select(StudyPlan).where(StudyPlan.status == PlanStatus.ACTIVE.value)):
         counts["active"] += 1
+        counts["not_saved"] += not plan.number_saved
         if blocklist.is_blocked(db, plan.phone):
             counts["blocked"] += 1
             continue

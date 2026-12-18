@@ -1,4 +1,4 @@
-# WA Bulk Portal — v1.2
+# WA Bulk Portal — v1.3
 
 A small, production-style web portal for sending WhatsApp messages (text + optional image) to a list of numbers from a CSV/Excel file, using **[WasenderAPI](https://wasenderapi.com/api-docs)**. It runs on your own PC like a desktop app (opens in the browser) or on a server.
 
@@ -29,6 +29,10 @@ Send each student **that day's study work every morning** and a **reminder every
 - **One button for everyone**: *Study Planner → 📤 Aaj ka plan sab ko bhejo* sends today's plan to every active student right now (whatever their time), with live progress and a per-student result. Students who already got today's plan are skipped; missed days go with the apology. A second button sends tonight's reminder to everyone.
 - **Automatic sending ON/OFF** (*Settings → Study Planner*): ON = each student gets messages at their own time while the portal is open; OFF = nothing goes out by itself, only with the two buttons.
 - **Pause / Resume** (days that passed during a pause are skipped, with no apology), **Edit**, **upload a new sheet** (today and future dates are replaced, history stays), **Send now / Send again** for any day, **Report CSV**.
+- **Exam countdown (v1.3)**: give a plan its final exam date (on the New plan form or with ✏️ Edit). Every message then ends with
+  "⏳ *Paper shuru hone mein 23 din baqi hain* (kul 60 din mein se · Exam: 01-03-2027)". "Kul" counts from the first day of the sheet. The day before, it says "Kal se paper shuru hain"; on exam day, "Best of luck"; after that, nothing.
+  Put `{countdown}` in a template to place the line yourself; `{days_left}`, `{total_days}` and `{exam_date}` also work. Leave the date empty for no countdown.
+- **"Number saved" tag (v1.3)**: a ✅ tick on every plan (in the list and on the plan page) for students who confirmed they saved your number. This follows WhatsApp's policy of messaging only people who know you. Filter the list by *Number save nahi kiya*; the Today card shows how many are left. The tag is only a marker: sending does not depend on it.
 - Uses the same safety as campaigns: blocklist check, random delay between students, 429 waits and retries.
 - ⚠️ Messages only go out **while the portal is running** (PC on, `run.bat` open). For sending that never stops, run it on a server/VPS.
 
@@ -91,6 +95,7 @@ No tool can promise that WhatsApp will never restrict a number. WasenderAPI conn
 - If you put the portal on a server: set `PORTAL_PASSWORD` and `SECRET_KEY`, and use HTTPS (Nginx/Caddy).
 
 ## Changelog
+- **1.3** Study Planner: final exam countdown at the end of every message; "number saved" tag with a filter
 - **1.2** Study Planner tab: date-wise plan per student, morning message + night reminder, apology catch-up after downtime, template sheet, default times in Settings
 - **1.1** Blocklist tab, 'Skipped' count in reports, phone search accepts 03xx format, uvicorn without extras (Python 3.15 install fix)
 - **1.0** First release

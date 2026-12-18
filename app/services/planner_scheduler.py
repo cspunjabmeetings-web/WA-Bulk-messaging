@@ -187,9 +187,11 @@ class PlannerScheduler:
                 if missed:
                     text = planner.render_catchup(p.catchup_template, p.name,
                                                   [(d.day, d.rows) for d in missed],
-                                                  (todays.day, todays.rows) if todays else None, p.columns)
+                                                  (todays.day, todays.rows) if todays else None, p.columns,
+                                                  exam=p.exam, on=today)
                 else:
-                    text = planner.render_day(p.message_template, p.name, todays.day, todays.rows, p.columns)
+                    text = planner.render_day(p.message_template, p.name, todays.day, todays.rows, p.columns,
+                                              exam=p.exam)
                 ok, error = await self._send_and_record(client, p, batch, text, max_retries,
                                                         late_ids={d.id for d in missed})
                 sent += ok
@@ -218,7 +220,8 @@ class PlannerScheduler:
                          and utcnow() - (_as_utc(todays.sent_at) or utcnow()) >= REMINDER_GAP))):
             if sent:
                 await self._sleep(random.uniform(3, 6))
-            text = planner.render_reminder(p.reminder_template, p.name, todays.day, todays.rows, p.columns)
+            text = planner.render_reminder(p.reminder_template, p.name, todays.day, todays.rows, p.columns,
+                                           exam=p.exam)
             try:
                 await deliver(client, p.phone, text)
                 self._set_days([todays.id], reminder_status=SENT, reminder_sent_at=utcnow(), reminder_error=None)
@@ -377,7 +380,7 @@ class PlannerScheduler:
                 raise WasenderError("Ye number blocklist mein hai.", status_code=409)
         render = planner.render_reminder if kind == "reminder" else planner.render_day
         template = p.reminder_template if kind == "reminder" else p.message_template
-        text = render(template, p.name, day.day, day.rows, p.columns)
+        text = render(template, p.name, day.day, day.rows, p.columns, exam=p.exam)
         async with self.lock(p.id):
             async with make_client(cfg.api_key) as client:
                 msg_id = await deliver(client, p.phone, text)
@@ -408,6 +411,15 @@ class _PlanInfo:
         self.reminder_template = plan.reminder_template
         self.catchup_template = plan.catchup_template
         self.columns = list(plan.task_columns or [])
+        self.exam = plan_exam(plan)
+
+
+def plan_exam(plan: StudyPlan) -> "planner.Exam | None":
+    """The plan's exam countdown (None when no exam date is set)."""
+    if not plan.exam_date:
+        return None
+    start = min((d.day for d in plan.days), default=None) or plan.exam_date
+    return planner.Exam(date=plan.exam_date, start=min(start, plan.exam_date))
 
 
 async def deliver(client: WasenderClient, phone: str, text: str) -> str | None:

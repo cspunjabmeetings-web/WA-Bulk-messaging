@@ -56,3 +56,28 @@ def init_db() -> None:
     from app import models  # noqa: F401  (register models)
 
     Base.metadata.create_all(engine)
+    _add_missing_columns()
+
+
+# Columns added after a table already existed (create_all never changes an existing table).
+_NEW_COLUMNS = {
+    "study_plans": {
+        "exam_date": "DATE",
+        "number_saved": "BOOLEAN NOT NULL DEFAULT 0",
+        "number_saved_at": "DATETIME",
+    },
+}
+
+
+def _add_missing_columns() -> None:
+    from sqlalchemy import inspect, text
+
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table, columns in _NEW_COLUMNS.items():
+            if not insp.has_table(table):
+                continue
+            have = {c["name"] for c in insp.get_columns(table)}
+            for name, ddl in columns.items():
+                if name not in have:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
