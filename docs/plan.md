@@ -94,19 +94,28 @@ with one click whenever they open it.
   `{countdown}` with no duplicate line, tick/untick, the `not_saved` count, and all earlier tests
   again. Headless browser screenshots were taken with no console errors.
 
-### Phase 10 — Daily note + message to students ⏳ (v1.4)
-Built first because it is smaller and useful at once.
-- **Daily "Important Note / Promotion"**: a text box on the Today card, above the send buttons.
-  Saved in settings with the date it applies to. Mode "sirf aaj" (default, it clears itself the next
-  day) or "jab tak hataun nahi". It is added at the end of every morning and catch-up message of
-  that day, by the scheduler and by the buttons. `{note}` places it elsewhere in a template.
-- **Message to students**: a new screen with all plans, checkboxes, "Select all", and filters
-  (number saved / not saved, subject, status, name search). One message box, or two boxes
-  (saved / not saved) so both groups get their own message in one run. Placeholders `{name}`,
-  `{countdown}`, `{exam_date}`. One message per phone number even if it has two plans.
-  It runs as a background job like "send to everyone": one by one, with delays, blocklist, Stop,
-  per-student result. A test send to the owner's own number first.
-- Reuse: the bulk job pattern in `planner_scheduler.py`, `render_message`, `deliver()`.
+### Phase 10 — Daily note + message to students ✅ (v1.4, branch `feature/v1.4`)
+- **Daily "Important Note / Promotion"**: a text box at the bottom of the Today card. Settings
+  `planner_note`, `planner_note_date`, `planner_note_mode` (`today` = clears itself the next day,
+  `until_cleared`). Added at the end of every morning and catch-up message (scheduler, "send to
+  everyone" button and "Send now"), after the countdown. `{note}` places it elsewhere. Reminders
+  never get it. Shown in the live previews.
+- **Message to students** (`✉️ Students ko message`, a new view): every plan with checkboxes,
+  "select all shown", filters (number saved / not saved, status, subject, name or number search).
+  One message, or a second one for not-saved students. Placeholders `{name}`, `{countdown}`,
+  `{days_left}`, `{total_days}`, `{exam_date}`. One message per phone number. A background job
+  like "send to everyone" (delay, blocklist, Stop, per-student result); only one planner job runs
+  at a time (409). A test send with a real student's data first.
+- **Subjects per plan** (`subjects` in the plans API) for the filter. A cell such as
+  `CS201 + CS101, ENG101` is split on `+ , / & ; |` and "and". Phase 11 reuses this.
+- No database change in this phase (the note lives in the settings table).
+- Bug found and fixed during testing: the start endpoint must be `async`, or the background task
+  cannot start ("no running event loop").
+- Tests: 41 scenario checks with a mock sender and a temp database (note rules, rendering,
+  API validation, send-all with the note, reminders without it, broadcast split / duplicates /
+  blocked / failed / Stop / 409). A headless Edge run on a copy of the real database (84 plans,
+  port 8001, mock mode): note save, filter CS101, select all, two messages, send to 40, result
+  table, with no console errors (except the old missing `favicon.ico`).
 
 ### Phase 11 — Subject-wise bulk update ⏳ (v1.4)
 - **Pick**: a subject list built from the `Subject` column of active and paused plans (matched

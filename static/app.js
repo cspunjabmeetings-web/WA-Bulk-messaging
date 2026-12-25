@@ -53,6 +53,12 @@ function portal() {
     dayStatusLabels: { pending: 'Pending', sent: 'Sent', failed: 'Failed', skipped: 'Skipped', missed: 'Missed' },
     previewKinds: [['message', '☀️ Subah'], ['reminder', '🌙 Raat'], ['catchup', '🙏 Maazrat']],
     dayFilters: [['', 'all'], ['upcoming', 'upcoming'], ['sent', 'sent'], ['problems', 'failed / missed'], ['skipped', 'skipped']],
+    // v1.4: daily note + message to students
+    pNote: null, noteForm: { note: '', mode: 'today' }, noteSaving: false,
+    bc: { saved: '', status: 'active', subject: '', q: '', selected: [], message: '', split: false, messageNotSaved: '',
+          testPhone: '', testing: false, sending: false },
+    bcPreview: { main: '', not_saved: '' }, bcRenderTimer: null, bcJob: null, bcJobPoller: null,
+    bcLabels: { sent: '✅ Bhej diya', failed: '❌ Failed', blocked: '⛔ Blocklist – nahi bheja' },
 
     async init() {
       const h = location.hash.replace('#', '');
@@ -292,6 +298,7 @@ function portal() {
     async loadPlans() {
       try { this.plans = await api('/api/planner/plans'); } catch (e) { this.toast(e.message, 'error'); }
       this.loadToday();
+      this.loadNote();
     },
     async loadToday() {
       try {
@@ -540,6 +547,158 @@ function portal() {
     fmtTime(iso) {
       if (!iso) return '';
       return new Date(/[zZ]|[+-]\d\d:\d\d$/.test(iso) ? iso : iso + 'Z').toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    },
+
+    // ---------------- v1.4: daily "Important Note / Promotion"
+    async loadNote() {
+      try {
+        const n = await api('/api/planner/note');
+        const dirty = this.pNote && this.noteForm.note !== (this.pNote.active ? this.pNote.note : '');
+        this.pNote = n;
+        if (!dirty) this.noteForm = { note: n.active ? n.note : '', mode: n.mode || 'today' };
+      } catch (e) { /* the card still works without it */ }
+    },
+    noteDirty() {
+      if (!this.pNote) return false;
+      const saved = this.pNote.active ? this.pNote.note : '';
+      return this.noteForm.note.trim() !== saved.trim() || (this.noteForm.note.trim() && this.noteForm.mode !== this.pNote.mode);
+    },
+    async saveNote(clear = false) {
+      if (clear && !confirm('Note hata dein? Aage ke messages mein nahi jayega.')) return;
+      this.noteSaving = true;
+      try {
+        this.pNote = await api('/api/planner/note', jsonOpts('PUT', { note: clear ? '' : this.noteForm.note, mode: this.noteForm.mode }));
+        this.noteForm = { note: this.pNote.active ? this.pNote.note : '', mode: this.pNote.mode };
+        this.toast(this.pNote.active ? '📌 Note save ho gaya – aaj ke har subah wale message ke aakhir mein jayega' : 'Note hata diya');
+      } catch (e) { this.toast(e.message, 'error'); }
+      this.noteSaving = false;
+    },
+
+    // ---------------- v1.4: message to chosen students
+    openBroadcast() {
+      this.closePlan();
+      this.pView = 'broadcast';
+      this.bc.selected = [];
+      this.bcPreview = { main: '', not_saved: '' };
+      if (!this.plans.length) this.loadPlans();
+      this.loadBroadcastStatus();
+    },
+    async loadBroadcastStatus() {
+      try { const j = await api('/api/planner/broadcast'); if (j.total !== undefined) { this.bcJob = j; if (j.running) this.pollBroadcast(); } }
+      catch (e) { /* ignore */ }
+    },
+    bcSubjects() {
+      const seen = new Map();
+      this.plans.forEach(p => (p.subjects || []).forEach(s => { const k = s.toLowerCase(); if (!seen.has(k)) seen.set(k, s); }));
+      return [...seen.values()].sort((a, b) => a.localeCompare(b));
+    },
+    bcPlans() {
+      const f = this.bc, q = f.q.trim().toLowerCase(), sub = f.subject.toLowerCase();
+      return this.plans.filter(p =>
+        (f.status === 'all' ? p.status !== 'completed' : p.status === f.status)
+        && (f.saved === '' || (f.saved === 'saved') === !!p.number_saved)
+        && (!sub || (p.subjects || []).some(s => s.toLowerCase() === sub))
+        && (!q || p.student_name.toLowerCase().includes(q) || p.phone.includes(q.replace(/\D/g, '').replace(/^0+/, '') || '~')));
+    },
+    subjectsLabel(p) {
+      const all = p.subjects || [], sub = this.bc.subject.toLowerCase();
+      const first = all.filter(s => s.toLowerCase() === sub).concat(all.filter(s => s.toLowerCase() !== sub));
+      return first.slice(0, 5).join(', ') + (all.length > 5 ? ` +${all.length - 5}` : '');
+    },
+    bcIsSel(id) { return this.bc.selected.includes(id); },
+    bcToggle(id) {
+      const i = this.bc.selected.indexOf(id);
+      if (i >= 0) this.bc.selected.splice(i, 1); else this.bc.selected.push(id);
+      this.bcRender();
+    },
+    bcAllVisibleSelected() { const v = this.bcPlans(); return v.length > 0 && v.every(p => this.bcIsSel(p.id)); },
+    bcSelectVisible() {
+      const v = this.bcPlans();
+      if (this.bcAllVisibleSelected()) this.bc.selected = this.bc.selected.filter(id => !v.some(p => p.id === id));
+      else v.forEach(p => { if (!this.bcIsSel(p.id)) this.bc.selected.push(p.id); });
+      this.bcRender();
+    },
+    bcClear() { this.bc.selected = []; this.bcRender(); },
+    bcChosen() { return this.plans.filter(p => this.bcIsSel(p.id)); },
+    bcStats() {
+      const chosen = this.bcChosen(), phones = new Set(), out = { total: chosen.length, unique: 0, saved: 0, not_saved: 0, blocked: 0 };
+      chosen.forEach(p => {
+        if (phones.has(p.phone)) return;
+        phones.add(p.phone); out.unique++;
+        out[p.number_saved ? 'saved' : 'not_saved']++;
+        if (p.blocked) out.blocked++;
+      });
+      return out;
+    },
+    bcUsesSplit() { return this.bc.split && this.bc.messageNotSaved.trim().length > 0; },
+    bcRender(delay = 350) {
+      clearTimeout(this.bcRenderTimer);
+      this.bcRenderTimer = setTimeout(async () => {
+        const chosen = this.bcChosen();
+        const first = this.bcUsesSplit() ? chosen.find(p => p.number_saved) : chosen[0];
+        const firstNot = chosen.find(p => !p.number_saved);
+        const one = async (plan, message) => message.trim()
+          ? (await api('/api/planner/broadcast/render', jsonOpts('POST', { plan_id: plan?.id || null, message }))).text : '';
+        try {
+          this.bcPreview = {
+            main: await one(first || (this.bcUsesSplit() ? null : firstNot), this.bc.message),
+            not_saved: this.bcUsesSplit() ? await one(firstNot, this.bc.messageNotSaved) : '',
+          };
+        } catch (e) { this.toast(e.message, 'error'); }
+      }, delay);
+    },
+    insertBcVar(ref, field, key) {
+      const el = document.getElementById(ref), token = `{${key}}`;
+      const s = el?.selectionStart ?? this.bc[field].length;
+      this.bc[field] = this.bc[field].slice(0, s) + token + this.bc[field].slice(el?.selectionEnd ?? s);
+      this.$nextTick(() => { if (el) { el.focus(); el.selectionStart = el.selectionEnd = s + token.length; } });
+      this.bcRender(0);
+    },
+    bcCanSend() { return this.bc.selected.length > 0 && this.bc.message.trim() && !this.bcJob?.running && !this.pJobRunning(); },
+    async bcTest(which = 'main') {
+      const message = which === 'not_saved' ? this.bc.messageNotSaved : this.bc.message;
+      if (!message.trim()) return this.toast('Pehle message likhein', 'error');
+      const chosen = this.bcChosen();
+      const sample = which === 'not_saved' ? chosen.find(p => !p.number_saved) : (this.bcUsesSplit() ? chosen.find(p => p.number_saved) : chosen[0]);
+      this.bc.testing = true;
+      try {
+        const r = await api('/api/planner/broadcast/test', jsonOpts('POST', { phone: this.bc.testPhone, message, plan_id: sample?.id || null }));
+        this.toast(`Test ${r.phone} par bhej diya ✅`);
+      } catch (e) { this.toast(e.message, 'error'); }
+      this.bc.testing = false;
+    },
+    async bcSend() {
+      const st = this.bcStats();
+      let msg = `${st.unique} students ko ye message abhi bhejein?`;
+      if (this.bcUsesSplit()) msg += `\n✅ Saved: ${st.saved} (pehla message) · ⚠️ Not saved: ${st.not_saved} (doosra message)`;
+      if (st.total > st.unique) msg += `\n${st.total - st.unique} plans ka number same hai – un ko ek hi message jayega.`;
+      if (st.blocked) msg += `\n⛔ ${st.blocked} blocklist mein hain – un ko nahi jayega.`;
+      msg += `\nAndazan waqt: ${this.bulkEstimate(st.unique - st.blocked)}. Is dauran portal band na karein.`;
+      if (!confirm(msg)) return;
+      this.bc.sending = true;
+      try {
+        this.bcJob = await api('/api/planner/broadcast', jsonOpts('POST', {
+          plan_ids: this.bc.selected, message: this.bc.message,
+          message_not_saved: this.bcUsesSplit() ? this.bc.messageNotSaved : null,
+        }));
+        this.pollBroadcast();
+      } catch (e) { this.toast(e.message, 'error'); }
+      this.bc.sending = false;
+    },
+    pollBroadcast() {
+      clearInterval(this.bcJobPoller);
+      this.bcJobPoller = setInterval(async () => {
+        try { this.bcJob = await api('/api/planner/broadcast'); } catch (e) { return; }
+        if (!this.bcJob.running) {
+          clearInterval(this.bcJobPoller);
+          this.toast(`Mukammal: ${this.bcJob.sent} ko bhej diya` + (this.bcJob.failed ? `, ${this.bcJob.failed} failed` : ''),
+                     this.bcJob.failed || this.bcJob.error ? 'error' : 'info');
+        }
+      }, 1500);
+    },
+    async bcStop() {
+      try { this.bcJob = await api('/api/planner/broadcast/stop', { method: 'POST' }); this.toast('Rok raha hoon…'); }
+      catch (e) { this.toast(e.message, 'error'); }
     },
 
     // ---------------- ui helpers

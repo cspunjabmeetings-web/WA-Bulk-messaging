@@ -18,9 +18,9 @@ from app.db import get_db
 from app.models import DayStatus, PlanDay, PlanStatus, StudyPlan
 from app.services import blocklist, planner, settings_store
 from app.services.contacts import ContactFileError, normalize_phone
-from app.services.planner_scheduler import plan_exam, scheduler
+from app.services.planner_scheduler import deliver, plan_exam, scheduler
 from app.services.settings_store import TIME_RE
-from app.services.wasender import WasenderError
+from app.services.wasender import WasenderError, make_client
 
 router = APIRouter(prefix="/api/planner")
 PENDING, SENT, FAILED, SKIPPED, MISSED = (s.value for s in DayStatus)
@@ -93,6 +93,7 @@ def _plan_dict(db: Session, plan: StudyPlan, with_days: bool = False) -> dict:
         "number_saved": bool(plan.number_saved), "number_saved_at": _iso(plan.number_saved_at),
         "exam_date": plan.exam_date.isoformat() if plan.exam_date else None,
         "exam": _exam_info(plan, today),
+        "subjects": planner.plan_subjects(d.rows for d in days),
     }
     if with_days:
         data["days"] = [{
@@ -226,12 +227,14 @@ def render_preview(body: RenderIn, db: Session = Depends(get_db)):
     # sample for the "sorry" message: the day before the first upcoming day, as if it was missed
     missed_day = next((d for d in reversed(ordered) if d < first), None)
     missed = [(missed_day, days[missed_day])] if missed_day else [(first - timedelta(days=1), days[first])]
+    note = settings_store.active_note(settings_store.load(db), today)
     return {
         "date": first.isoformat(),
-        "message": planner.render_day(body.message_template, name, first, days[first], columns, exam=exam),
+        "message": planner.render_day(body.message_template, name, first, days[first], columns, exam=exam,
+                                      note=note),
         "reminder": planner.render_reminder(body.reminder_template, name, first, days[first], columns, exam=exam),
         "catchup": planner.render_catchup(body.catchup_template, name, missed, (first, days[first]), columns,
-                                          exam=exam),
+                                          exam=exam, note=note),
     }
 
 
@@ -518,3 +521,131 @@ def send_all_status():
 def send_all_stop():
     scheduler.stop_bulk()
     return scheduler.job or {"running": False}
+
+
+# ------------------------------------------------------------------ v1.4: daily "Important Note / Promotion"
+def _note_dict(cfg: settings_store.SendingSettings) -> dict:
+    today = planner.local_now().date()
+    active = settings_store.active_note(cfg, today)
+    return {"note": cfg.planner_note, "mode": cfg.planner_note_mode, "date": cfg.planner_note_date or None,
+            "active": bool(active), "block": planner.note_block(active), "today": today.isoformat(),
+            "max_length": settings_store.NOTE_MAX}
+
+
+class NoteIn(BaseModel):
+    note: str = Field("", max_length=settings_store.NOTE_MAX)
+    mode: str = "today"
+
+
+@router.get("/note")
+def get_note(db: Session = Depends(get_db)):
+    return _note_dict(settings_store.load(db))
+
+
+@router.put("/note")
+def save_note(body: NoteIn, db: Session = Depends(get_db)):
+    """Save (or clear, with an empty note) the note added to today's morning messages."""
+    if body.mode not in settings_store.NOTE_MODES:
+        raise HTTPException(422, "mode must be 'today' or 'until_cleared'")
+    note = body.note.strip()
+    cfg = settings_store.save(db, planner_note=note, planner_note_mode=body.mode,
+                              planner_note_date=planner.local_now().date().isoformat() if note else "")
+    return _note_dict(cfg)
+
+
+# ------------------------------------------------------------------ v1.4: message to chosen students
+class BroadcastIn(BaseModel):
+    plan_ids: list[int] = Field(..., min_length=1, max_length=5000)
+    message: str = Field(..., min_length=1, max_length=3000)
+    message_not_saved: str | None = Field(None, max_length=3000)   # set = students without ✅ get this one
+
+
+class BroadcastRenderIn(BaseModel):
+    plan_id: int | None = None
+    message: str = Field("", max_length=3000)
+
+
+class BroadcastTestIn(BroadcastRenderIn):
+    phone: str = Field(..., min_length=5, max_length=64)
+
+
+def _broadcast_text(plan: StudyPlan | None, template: str, today: date) -> str:
+    if plan is None:
+        return planner.render_broadcast(template, "Student", None, today)
+    return planner.render_broadcast(template, plan.student_name, plan_exam(plan), today)
+
+
+def _recipients(db: Session, body: BroadcastIn) -> tuple[list[dict], int]:
+    """One recipient per phone number (the first chosen plan of that number). Returns (list, duplicates)."""
+    today = planner.local_now().date()
+    split = bool(body.message_not_saved and body.message_not_saved.strip())
+    plans = {p.id: p for p in db.scalars(select(StudyPlan).where(StudyPlan.id.in_(body.plan_ids)))}
+    out, seen, dupes = [], set(), 0
+    for pid in body.plan_ids:
+        plan = plans.get(pid)
+        if not plan:
+            continue
+        if plan.phone in seen:
+            dupes += 1
+            continue
+        seen.add(plan.phone)
+        group = "saved" if plan.number_saved else "not_saved"
+        template = body.message_not_saved if split and group == "not_saved" else body.message
+        out.append({"plan_id": plan.id, "name": plan.student_name, "phone": plan.phone,
+                    "group": group if split else "all", "text": _broadcast_text(plan, template.strip(), today)})
+    return out, dupes
+
+
+@router.post("/broadcast/render")
+def broadcast_render(body: BroadcastRenderIn, db: Session = Depends(get_db)):
+    """The message as one student will get it (for the live preview)."""
+    plan = _get_plan(db, body.plan_id) if body.plan_id else None
+    return {"text": _broadcast_text(plan, body.message, planner.local_now().date())}
+
+
+@router.post("/broadcast/test")
+async def broadcast_test(body: BroadcastTestIn, db: Session = Depends(get_db)):
+    """Send the rendered message once to any number (usually the owner's own) before the real run."""
+    cfg = settings_store.load(db)
+    if not cfg.api_key and not settings.wasender_mock:
+        raise HTTPException(400, "Pehle Settings mein WasenderAPI API key add karein.")
+    if not body.message.strip():
+        raise HTTPException(422, "Message khali hai.")
+    phone = _clean_phone(body.phone)
+    plan = _get_plan(db, body.plan_id) if body.plan_id else None
+    text = _broadcast_text(plan, body.message, planner.local_now().date())
+    try:
+        async with make_client(cfg.api_key) as client:
+            await deliver(client, phone, text)
+    except WasenderError as exc:
+        raise HTTPException(exc.status_code if exc.status_code and 400 <= exc.status_code < 600 else 502, exc.message)
+    return {"ok": True, "phone": phone, "text": text}
+
+
+@router.post("/broadcast")
+async def broadcast_start(body: BroadcastIn, db: Session = Depends(get_db)):
+    cfg = settings_store.load(db)
+    if not cfg.api_key and not settings.wasender_mock:
+        raise HTTPException(400, "Pehle Settings mein WasenderAPI API key add karein.")
+    if not body.message.strip():
+        raise HTTPException(422, "Message khali hai.")
+    recipients, dupes = _recipients(db, body)
+    if not recipients:
+        raise HTTPException(422, "Koi student nahi chuna gaya.")
+    try:
+        job = scheduler.start_broadcast(recipients)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc))
+    job["duplicates"] = dupes
+    return job
+
+
+@router.get("/broadcast")
+def broadcast_status():
+    return scheduler.broadcast or {"running": False}
+
+
+@router.post("/broadcast/stop")
+def broadcast_stop():
+    scheduler.stop_broadcast()
+    return scheduler.broadcast or {"running": False}

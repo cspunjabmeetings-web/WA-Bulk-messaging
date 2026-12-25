@@ -227,11 +227,11 @@ Settings: `PUT /api/settings` accepts `planner_send_time` and `planner_reminder_
 - A crash between "sent to WhatsApp" and "saved in DB" could resend that one message after a restart
   (very rare).
 
-## 11. Planned for v1.4 (approved 2026-12-24, not built yet)
-Sections 1–10 describe v1.3. This section is the target behaviour of v1.4. Paths and names may
-still change during the build.
+## 11. v1.4 (approved 2026-12-24)
+Sections 1–10 describe v1.3. 11.1 and 11.2 are built (phase 10); 11.3 and 11.4 are planned
+(phase 11).
 
-### 11.1 Daily note ("Important Note / Promotion")
+### 11.1 Daily note ("Important Note / Promotion") ✅
 - Settings: `planner_note` (text, max 1000 chars), `planner_note_date` (the date it applies to),
   `planner_note_mode` (`today` | `until_cleared`, default `today`).
 - The note is active when it is not empty and either the mode is `until_cleared` or
@@ -248,26 +248,35 @@ still change during the build.
   ```
   If the template contains `{note}`, the note goes there instead and is not added at the end.
   Reminders do not get the note.
-- UI: a text box with the mode switch on the Today card, above the buttons, and the note shown in
-  the previews.
-- API: `GET/PUT /api/planner/note`.
+- Saving an empty note removes it. The note is trimmed; max 1000 characters (422 above that).
+- UI: a text box with the mode switch at the bottom of the Today card, a status pill, a sample of
+  how it will look, and the note in the live previews.
+- API: `GET /api/planner/note` → `{note, mode, date, active, block, today, max_length}`;
+  `PUT /api/planner/note` with `{note, mode}`.
 
-### 11.2 Message to students
+### 11.2 Message to students ✅
 - Recipients: plans chosen by hand or by filter: `number_saved` (all / saved / not saved), subject,
-  status (`active` by default, `paused` optional), and a name search.
-- Text: one message for everyone, or two: `message_saved` and `message_not_saved`. Placeholders
-  `{name}`, `{countdown}`, `{days_left}`, `{exam_date}`. Max 3000 chars each.
+  status (`active` by default, `paused`, or both), and a name or number search. The subject filter
+  uses `subjects` from `GET /plans`: the distinct values of the `Subject` column (header names
+  `subject`, `subjects`, `mazmoon`, `course`, `course code`), split on `+ , / & ; |` and "and",
+  compared without case.
+- Text: `message` for everyone, or also `message_not_saved` (when not blank, students without ✅
+  get that one). Placeholders `{name}`, `{countdown}`, `{days_left}`, `{total_days}`,
+  `{exam_date}`, filled from the student's plan; nothing is added automatically. Max 3000 chars.
 - One message per phone number: if a number has more than one chosen plan, it gets one message
   (the first plan's name).
 - Sending: a background job like `send-all` (one at a time with the Settings delay, blocklisted
-  numbers skipped, Stop, a per-student result `sent` / `blocked` / `failed`). It cannot run while
-  another planner job runs (409).
-- A test send of the rendered text to any number first.
-- API: `POST /api/planner/broadcast` (`plan_ids`, texts), `GET /api/planner/broadcast` (progress),
-  `POST /api/planner/broadcast/stop`, `POST /api/planner/broadcast/test`.
+  numbers skipped, Stop also during the delay, a per-student result `sent` / `blocked` / `failed`
+  with the group). It stops early on a 401/403 session error. Only one planner job (send-all or
+  broadcast) runs at a time; a second start gives 409. The job lives in memory only.
+- A test send of the rendered text (with a chosen student's data) to any number first.
+- API: `POST /api/planner/broadcast` (`plan_ids`, `message`, `message_not_saved`) → the job plus
+  `duplicates`; `GET /api/planner/broadcast` (progress); `POST /api/planner/broadcast/stop`;
+  `POST /api/planner/broadcast/render` (`plan_id`, `message` → `text`);
+  `POST /api/planner/broadcast/test` (`phone`, `message`, `plan_id`).
 - Messages are not stored per day and do not change any `PlanDay`.
 
-### 11.3 Subject-wise bulk update
+### 11.3 Subject-wise bulk update (phase 11, not built yet)
 - **Subjects**: `GET /api/planner/subjects` lists the distinct `Subject` values (trimmed, case
   ignored) in active and paused plans, with the plans and the count of unsent days for each.
 - **Which days change**: only days of the chosen plans whose morning `status` is `pending` or
@@ -288,7 +297,7 @@ still change during the build.
   undone_at`). `POST /api/planner/subject-update/{edit_id}/undo` puts the old rows back on the days
   that are still unsent and reports any it could not restore.
 
-### 11.4 Safety during the update
+### 11.4 Safety during the update (phase 11, not built yet)
 - `init_db()` copies `data/portal.db` to `data/backups/portal-<date-time>.db` before it adds a
   table or column.
 - Only new tables and columns; nothing renamed or removed.
