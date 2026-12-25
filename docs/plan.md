@@ -1,7 +1,16 @@
 # Study Planner — Plan
 
-Status: **v1.2 built, tested in mock mode, pushed to GitHub (commit `ea6ffc6`).**
-Next step: a live test with a real WhatsApp number (see "Phase 6").
+Status: **v1.3 built, tested and pushed to GitHub (commit `57ee1aa`).** The owner ran a live test on
+the real number with automatic sending OFF and the send-to-all button.
+
+**Next: v1.4 (approved by the owner on 2026-12-24, not built yet).** See phases 10–12 and
+"Safe rollout" below.
+
+| Version | Commit | What |
+|---|---|---|
+| 1.2 | `ea6ffc6` | Study Planner tab (phases 1–7 below) |
+| 1.2 | `a3f7c36` | "Send to everyone" buttons, automatic sending ON/OFF (phase 8) |
+| 1.3 | `57ee1aa` | Final exam countdown, "number saved" tag (phase 9) |
 
 ## Approach
 Reuse what the portal already has instead of building it again:
@@ -43,7 +52,7 @@ report CSV, template, defaults, status. See `spec.md` §7.
 
 ### Phase 5 — UI (`static/index.html`, `static/app.js`) ✅
 - Study Planner tab with three views: list, new plan, and plan detail (with an edit panel).
-- Settings card for the default times.
+  The detail view also has a Settings card for the default times.
 - Tailwind rebuilt into `static/vendor/app.css`.
 
 ### Phase 6 — Testing
@@ -51,27 +60,99 @@ report CSV, template, defaults, status. See `spec.md` §7.
   2-day downtime catch-up, auto-complete, 401 / 422 errors, send now, pause/resume, replace sheet,
   blocklist, long-message split, time validation.
 - ✅ Headless browser check of every screen, with no console errors.
-- ⏳ **Live test with a real number** (owner):
-  1. Download the template, set the dates to today and the next days.
-  2. Create a plan for your own number with a morning time a few minutes ahead.
-  3. Send a test of all three previews.
-  4. Check the morning message arrives, then use "Reminder abhi".
-  5. Delete the test plan afterwards.
+- ✅ **Live test with a real number** (owner): a test plan on their own number, sent with the
+  button while automatic sending was OFF. The test plan was deleted afterwards.
 
 ### Phase 7 — Documentation ✅
 README (v1.2 section and changelog), `docs/intent.md`, `docs/plan.md`, `docs/spec.md`.
 
+### Phase 8 — One button for everyone + automatic ON/OFF ✅ (v1.2, `a3f7c36`)
+The owner keeps the portal on their own PC and does not run it all day, so sending must also work
+with one click whenever they open it.
+- `POST /api/planner/send-all?kind=morning|reminder` runs a background job over all active plans,
+  using the same catch-up rules and no duplicates. Live progress, Stop, and a per-student result.
+- `GET /api/planner/today` gives the counts shown on the Today card.
+- Setting `planner_auto_send`: when it is OFF the scheduler sends nothing by itself, and only the
+  buttons send.
+- Tested with a fake clock: catch-up, already sent, blocklisted, failed, a second press gives
+  no duplicates, and auto OFF/ON.
+
+### Phase 9 — Exam countdown + "number saved" tag ✅ (v1.3, `57ee1aa`)
+- **Exam countdown:** `StudyPlan.exam_date`, which is optional. Every message (morning, reminder,
+  apology) ends with "Paper shuru hone mein N din baqi hain (kul T din mein se · Exam: …)".
+  There is a different line for "kal" and for exam day, and no line once the exam has passed.
+  `{countdown}`, `{days_left}`, `{total_days}` and `{exam_date}` work as placeholders.
+  The date is set on the New plan form (the last date used is remembered) or in Edit.
+- **Number saved tag:** `StudyPlan.number_saved` and `number_saved_at`. A ✅ tick on every plan in
+  the list and in the detail view, a checkbox on the New plan form, list filters
+  (all / not saved / saved), and a "not saved" count on the Today card. It is a marker only, and
+  sending does not depend on it.
+- **Migration:** `db._add_missing_columns()` adds the new columns to an existing `portal.db`.
+  This was tested on a copy of the real database first.
+- Tests: the countdown on each day (3 days before, the day before, exam day, after the exam),
+  catch-up and reminder, a past exam date is rejected, edit and clear of the date, a custom
+  `{countdown}` with no duplicate line, tick/untick, the `not_saved` count, and all earlier tests
+  again. Headless browser screenshots were taken with no console errors.
+
+### Phase 10 — Daily note + message to students ⏳ (v1.4)
+Built first because it is smaller and useful at once.
+- **Daily "Important Note / Promotion"**: a text box on the Today card, above the send buttons.
+  Saved in settings with the date it applies to. Mode "sirf aaj" (default, it clears itself the next
+  day) or "jab tak hataun nahi". It is added at the end of every morning and catch-up message of
+  that day, by the scheduler and by the buttons. `{note}` places it elsewhere in a template.
+- **Message to students**: a new screen with all plans, checkboxes, "Select all", and filters
+  (number saved / not saved, subject, status, name search). One message box, or two boxes
+  (saved / not saved) so both groups get their own message in one run. Placeholders `{name}`,
+  `{countdown}`, `{exam_date}`. One message per phone number even if it has two plans.
+  It runs as a background job like "send to everyone": one by one, with delays, blocklist, Stop,
+  per-student result. A test send to the owner's own number first.
+- Reuse: the bulk job pattern in `planner_scheduler.py`, `render_message`, `deliver()`.
+
+### Phase 11 — Subject-wise bulk update ⏳ (v1.4)
+- **Pick**: a subject list built from the `Subject` column of active and paused plans (matched
+  without case and extra spaces), then the students who have that subject, with checkboxes,
+  "Select all" and the saved filter.
+- **Mode A, Find & Replace**: text → text, in chosen columns (Topic / Task / Notes / all), only in
+  that subject's rows of unsent days.
+- **Mode B, new sequence**: upload a sheet `Din | Topic | Task | Notes` (no dates; a template can be
+  downloaded). Din *k* goes to the *k*-th date of that subject in each plan. Days already sent keep
+  their content. Other subjects on the same date are not touched.
+- **Preview** of old against new per student, and totals, before anything is saved.
+- **Undo**: each update stores the old rows of every changed day (new table `plan_edits`), so it
+  can be undone while those days are still unsent.
+- Optional short notice to the affected students ("Aapke CS101 plan mein tabdeeli hui hai").
+
+### Phase 12 — Docs and release ⏳ (v1.4)
+README (v1.4 section and changelog), these docs, version 1.4.0, then the rollout below.
+
+## Safe rollout (the portal is live)
+1. **Save the current state**: commit the pending v1.3 doc changes.
+2. **Rollback point**: tag the current commit `v1.3-stable` and push the tag to GitHub.
+3. **Database backup**: copy `data/portal.db` and `.env` with the date in the name, to a folder
+   outside the project. These two files are not on GitHub, so this copy is their only backup.
+   New code also copies `portal.db` automatically before it changes the database layout.
+4. **Do not touch the live copy**: work on the branch `feature/v1.4` in the separate folder
+   `Documents\wa-bulk-portal-v1.4` (git worktree). Run the test copy on another port (8001) with a copy of the database and
+   `WASENDER_MOCK=true`, so nothing reaches real students.
+5. **Additive changes only**: new tables and columns, no renamed or removed ones. The old code can
+   still run on the new database if we need to go back.
+6. One commit per phase. Merge into `main` only after the tests pass. Then: stop the live portal,
+   back up the database again, pull the new code, start it, and run a short live test on the
+   owner's own number.
+7. **Rollback**: see "Version control on GitHub" below.
+
 ## Files changed
 | File | Change |
 |---|---|
-| `app/models.py` | `StudyPlan`, `PlanDay`, `PlanStatus`, `DayStatus` |
-| `app/services/planner.py` | **new**: sheet parsing, dates, messages, template |
-| `app/services/planner_scheduler.py` | **new**: background sender |
-| `app/api/planner_routes.py` | **new**: REST API |
+| `app/models.py` | `StudyPlan`, `PlanDay`, `PlanStatus`, `DayStatus`; v1.3: `exam_date`, `number_saved`, `number_saved_at` |
+| `app/db.py` | v1.3: `_add_missing_columns()` (adds the new columns to an existing database) |
+| `app/services/planner.py` | **new**: sheet parsing, dates, messages, template; v1.3: `Exam`, countdown line |
+| `app/services/planner_scheduler.py` | **new**: background sender, bulk "send to everyone" job, `plan_exam()` |
+| `app/api/planner_routes.py` | **new**: REST API; `/today`, `/send-all`; v1.3: `/plans/{id}/saved`, `exam_date` |
 | `app/main.py` | include the router; start/stop the scheduler |
-| `app/config.py` | `TIMEZONE` (default `Asia/Karachi`), version 1.2.0 |
-| `app/services/settings_store.py` | `planner_send_time`, `planner_reminder_time` |
-| `app/api/routes.py` | settings API accepts the two planner times |
+| `app/config.py` | `TIMEZONE` (default `Asia/Karachi`), version 1.3.0 |
+| `app/services/settings_store.py` | `planner_send_time`, `planner_reminder_time`, `planner_auto_send` |
+| `app/api/routes.py` | the settings API accepts the planner times and auto-send |
 | `static/index.html`, `static/app.js`, `static/vendor/app.css` | new tab and settings card |
 | `README.md` | feature documentation |
 
@@ -79,13 +160,48 @@ README (v1.2 section and changelog), `docs/intent.md`, `docs/plan.md`, `docs/spe
 | Risk | Handling |
 |---|---|
 | PC off or portal closed at send time | Catch-up message with apology at the next send time (max 7 days); a warning is shown in the UI |
-| WhatsApp ban risk | One by one, random delay between students, blocklist check, low daily volume (2 messages per student) |
+| WhatsApp ban risk | One by one, random delay between students, blocklist check, low daily volume (2 messages per student), and the "number saved" tag so the owner messages only students who saved the number |
+| Portal not open at send time | Automatic sending can be turned OFF and everything sent with one button whenever the portal is opened |
 | Trial plan limit (1 msg/min) | 429 → wait `retry_after` and retry |
 | Wrong dates in the sheet | Preview lists bad rows; past dates are shown as skipped before activation |
 | Double sending | Unique date per plan, status checks, per-plan lock between the scheduler and manual sends |
 | Windows without tz database | Falls back to fixed UTC+5 (Pakistan has no daylight saving) |
+| v1.4: a bulk update changes the wrong rows | Preview first, only unsent days change, and undo |
+| v1.4: a new release breaks the live portal | Separate branch and folder, mock tests, database backup, `v1.3-stable` tag to go back to |
+| v1.4: message to students raises ban risk | Same delays and blocklist as other sends, one message per number, saved / not-saved filter |
+
+## Decisions on the v1.4 open points (owner, 2026-12-25)
+- **Mode B, different length** (default accepted): if the new sequence has fewer days, the leftover
+  dates lose that subject's rows (a date with nothing left is skipped). If it has more, the extra
+  days go on the next free dates after the subject's last date and before the exam; when there is
+  no room, that student is shown with a warning and left unchanged.
+- **Message variation** (default accepted): not in v1.4. Every chosen student gets the same text
+  (apart from the placeholders).
+- **Where the live portal runs**: from **this folder** (`Documents\wa-bulk-portal`) on the owner's
+  PC, on branch `main`. So this folder must always stay on `main`, and v1.4 is developed in the
+  separate worktree folder `Documents\wa-bulk-portal-v1.4` (branch `feature/v1.4`).
+
+## Version control on GitHub
+- `main` = what runs live. Nothing is pushed to `main` directly; every change comes through a
+  pull request from a feature branch, merged only after the tests pass.
+- Every stable release gets a tag: `v1.3-stable` (commit `57ee1aa`) now, `v1.4.0` when v1.4 ships.
+- **Going back to v1.3 if v1.4 has a bug** (in `Documents\wa-bulk-portal`):
+  1. Stop the portal.
+  2. `git checkout v1.3-stable` (the folder now runs the v1.3 code; `main` on GitHub is unchanged).
+  3. Copy the database backup back to `data\portal.db` (and delete `portal.db-wal` / `-shm`).
+  4. Start the portal. To return to the newest code later: `git checkout main`.
+- Bugs found **during** development never reach the live portal: they stay on `feature/v1.4`
+  until fixed. The live folder is not touched.
+
+## Next version (v2, deferred by the owner)
+- **Host the portal on a private VPS** so active plans go out 24/7 without the PC.
+- **Subject Library on the VPS**: each subject's syllabus is stored once and divided into days.
+  Plans are linked to subjects; replacing a syllabus updates the upcoming days of every linked
+  student by itself.
+- **Daily report on WhatsApp to the admin number**: how many students got today's plan, and any errors.
 
 ## Ideas for later (not planned yet)
+- A Settings option to send only to students marked "number saved".
 - Master sheet with a Phone column (many students in one upload).
 - Student replies "done" through the WasenderAPI webhook, to mark days complete.
 - Weekly progress summary to the teacher or parent.
