@@ -3,14 +3,15 @@
 Status: **v1.3 built, tested and pushed to GitHub (commit `57ee1aa`).** The owner ran a live test on
 the real number with automatic sending OFF and the send-to-all button.
 
-**Next: v1.4 (approved by the owner on 2026-12-24, not built yet).** See phases 10–12 and
-"Safe rollout" below.
+**v1.4 (approved 2026-12-24)**: phases 10 and 11 built and tested on `feature/v1.4`; phase 12
+(release) in progress. See "Safe rollout" below.
 
 | Version | Commit | What |
 |---|---|---|
 | 1.2 | `ea6ffc6` | Study Planner tab (phases 1–7 below) |
 | 1.2 | `a3f7c36` | "Send to everyone" buttons, automatic sending ON/OFF (phase 8) |
-| 1.3 | `57ee1aa` | Final exam countdown, "number saved" tag (phase 9) |
+| 1.3 | `57ee1aa` | Final exam countdown, "number saved" tag (phase 9) — tag `v1.3-stable` |
+| 1.4 | PR #1 | Daily note, message to students (phase 10), subject-wise update (phase 11) — tag `v1.4.0` |
 
 ## Approach
 Reuse what the portal already has instead of building it again:
