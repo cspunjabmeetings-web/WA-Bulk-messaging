@@ -117,19 +117,32 @@ with one click whenever they open it.
   port 8001, mock mode): note save, filter CS101, select all, two messages, send to 40, result
   table, with no console errors (except the old missing `favicon.ico`).
 
-### Phase 11 — Subject-wise bulk update ⏳ (v1.4)
-- **Pick**: a subject list built from the `Subject` column of active and paused plans (matched
-  without case and extra spaces), then the students who have that subject, with checkboxes,
-  "Select all" and the saved filter.
-- **Mode A, Find & Replace**: text → text, in chosen columns (Topic / Task / Notes / all), only in
-  that subject's rows of unsent days.
-- **Mode B, new sequence**: upload a sheet `Din | Topic | Task | Notes` (no dates; a template can be
-  downloaded). Din *k* goes to the *k*-th date of that subject in each plan. Days already sent keep
-  their content. Other subjects on the same date are not touched.
-- **Preview** of old against new per student, and totals, before anything is saved.
-- **Undo**: each update stores the old rows of every changed day (new table `plan_edits`), so it
-  can be undone while those days are still unsent.
-- Optional short notice to the affected students ("Aapke CS101 plan mein tabdeeli hui hai").
+### Phase 11 — Subject-wise bulk update ✅ (v1.4, branch `feature/v1.4`)
+- New screen **🛠 Subject update**: pick a subject (list from active + paused plans, with the
+  number of students), tick the students (all / some, saved filter), choose a mode, **Preview**
+  (nothing saved), then **apply**; optional notice message (`{name}`, `{subject}`) to the changed
+  students; a **history** of the last 20 updates with **↩️ Wapas karein** (undo).
+- **Find & Replace**: plain text, case-insensitive unless "Match case", in chosen columns or all
+  (never the Subject column), in every unsent row that names the subject, also combined cells
+  such as `CS201 + CS101`.
+- **New sequence**: `Din | Topic | Task | Notes` sheet (template download). Only rows whose Subject
+  cell is exactly that subject are replaced; combined cells are left alone and shown as a warning.
+  Length rules as decided by the owner (fewer → cleared and skipped; more → next dates before the
+  exam, otherwise that plan is unchanged).
+- **Safety**: only `pending` / `failed` days change. On apply every day is checked again; if a plan
+  changed after the preview (for example a day was sent), that plan is skipped with a message.
+  A preview can be applied once, within 1 hour. Undo restores only days that are still unsent and
+  unchanged since the update, and reports the others.
+- **Database**: new table `plan_edits`. `init_db()` first copies `portal.db` to
+  `data/backups/portal-<date>-before-update.db` whenever it is about to add a table or a column.
+- Code: `app/services/subject_update.py` (logic), `app/api/subject_routes.py` (API), model
+  `PlanEdit`, `db.backup_database()`.
+- Tests: `tests/scenario_phase11.py`, 43 checks (subjects list, find & replace incl. match case and
+  columns, apply, double apply refused, undo with a day sent in between, sequence shorter and
+  longer, no room before the exam, stale preview, notice, template, bad sheet, upgrade of a copy
+  of the real v1.3 database with the automatic backup). Phase 10's 41 checks still pass. Headless
+  Edge on a copy of the real database: CS101, 41 students, find & replace preview (36 students,
+  373 days), apply, sequence preview, undo — no console errors.
 
 ### Phase 12 — Docs and release ⏳ (v1.4)
 README (v1.4 section and changelog), these docs, version 1.4.0, then the rollout below.

@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.planner_routes import router as planner_router
 from app.api.routes import router
+from app.api.subject_routes import router as subject_router
 from app.config import BASE_DIR, settings
 from app.db import init_db
 from app.services.campaign_runner import runner
@@ -78,6 +79,7 @@ def logout():
 # ------------------------------------------------------------------ routes
 app.include_router(router)
 app.include_router(planner_router)
+app.include_router(subject_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 

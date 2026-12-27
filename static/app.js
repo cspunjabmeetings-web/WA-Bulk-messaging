@@ -59,6 +59,11 @@ function portal() {
           testPhone: '', testing: false, sending: false },
     bcPreview: { main: '', not_saved: '' }, bcRenderTimer: null, bcJob: null, bcJobPoller: null,
     bcLabels: { sent: '✅ Bhej diya', failed: '❌ Failed', blocked: '⛔ Blocklist – nahi bheja' },
+    // v1.4: subject-wise bulk update
+    su: { subjects: [], subject: '', selected: [], saved: '', mode: 'replace', find: '', replace: '', columns: [],
+          matchCase: false, file: null, fileName: '', preview: null, loading: false, applying: false,
+          notice: false, noticeMsg: '', history: [], result: null },
+    suKindLabels: { change: '✏️ Badla', clear: '🗑 Khali (skip)', append: '➕ Jora', new: '🆕 Naya din' },
 
     async init() {
       const h = location.hash.replace('#', '');
@@ -699,6 +704,95 @@ function portal() {
     async bcStop() {
       try { this.bcJob = await api('/api/planner/broadcast/stop', { method: 'POST' }); this.toast('Rok raha hoon…'); }
       catch (e) { this.toast(e.message, 'error'); }
+    },
+
+    // ---------------- v1.4: subject-wise bulk update
+    async openSubjectUpdate() {
+      this.closePlan();
+      this.pView = 'subject';
+      Object.assign(this.su, { subject: '', selected: [], preview: null, result: null, find: '', replace: '', file: null, fileName: '',
+        noticeMsg: 'Assalam o Alaikum {name}! Aap ke {subject} study plan mein kuch tabdeeli ki gayi hai. Aane wale dinon ke messages naye plan ke mutabiq honge.' });
+      if (!this.plans.length) this.loadPlans();
+      await Promise.all([this.loadSubjects(), this.loadSuHistory()]);
+    },
+    async loadSubjects() {
+      try { this.su.subjects = await api('/api/planner/subjects'); } catch (e) { this.toast(e.message, 'error'); }
+    },
+    async loadSuHistory() {
+      try { this.su.history = await api('/api/planner/subject-update/history'); } catch (e) { /* ignore */ }
+    },
+    suEntry() { return this.su.subjects.find(s => s.key === this.su.subject) || null; },
+    suPickSubject() { this.su.selected = []; this.suReset(); },
+    suPlans() {
+      const e = this.suEntry(); if (!e) return [];
+      return e.plans.filter(p => this.su.saved === '' || (this.su.saved === 'saved') === p.number_saved);
+    },
+    suIsSel(id) { return this.su.selected.includes(id); },
+    suToggle(id) { const i = this.su.selected.indexOf(id); if (i >= 0) this.su.selected.splice(i, 1); else this.su.selected.push(id); this.suReset(); },
+    suAllSelected() { const v = this.suPlans(); return v.length > 0 && v.every(p => this.suIsSel(p.id)); },
+    suSelectAll() {
+      const v = this.suPlans();
+      if (this.suAllSelected()) this.su.selected = this.su.selected.filter(id => !v.some(p => p.id === id));
+      else v.forEach(p => { if (!this.suIsSel(p.id)) this.su.selected.push(p.id); });
+      this.suReset();
+    },
+    suColumnChoices() {
+      const skip = ['subject', 'subjects', 'mazmoon', 'course', 'course code', 'course_code'];
+      const seen = new Map();
+      this.plans.filter(p => this.su.selected.includes(p.id))
+        .forEach(p => (p.task_columns || []).forEach(c => { const k = c.toLowerCase(); if (!skip.includes(k) && !seen.has(k)) seen.set(k, c); }));
+      return [...seen.values()];
+    },
+    suToggleColumn(c) { const i = this.su.columns.indexOf(c); if (i >= 0) this.su.columns.splice(i, 1); else this.su.columns.push(c); this.suReset(); },
+    suReset() { this.su.preview = null; this.su.result = null; },
+    suPickFile(f) { if (!f) return; this.su.file = f; this.su.fileName = f.name; this.suReset(); },
+    suCanPreview() {
+      if (!this.su.subject || !this.su.selected.length || this.su.loading) return false;
+      return this.su.mode === 'replace' ? this.su.find.trim().length > 0 : !!this.su.file;
+    },
+    async suPreview() {
+      const fd = new FormData();
+      fd.append('mode', this.su.mode); fd.append('subject', this.suEntry()?.subject || this.su.subject);
+      fd.append('plan_ids', this.su.selected.join(','));
+      if (this.su.mode === 'replace') {
+        fd.append('find', this.su.find); fd.append('replace', this.su.replace);
+        fd.append('columns', this.su.columns.join(',')); fd.append('match_case', this.su.matchCase ? 'true' : 'false');
+      } else fd.append('file', this.su.file);
+      this.su.loading = true; this.su.result = null;
+      try { this.su.preview = await api('/api/planner/subject-update/preview', { method: 'POST', body: fd }); }
+      catch (e) { this.toast(e.message, 'error'); }
+      this.su.loading = false;
+    },
+    async suApply() {
+      const t = this.su.preview.totals;
+      let msg = `${t.plans_changed} students ke ${t.days_changed} din badlein?`;
+      if (t.days_cleared) msg += `\n🗑 ${t.days_cleared} din khali ho kar skip honge.`;
+      if (t.days_added) msg += `\n➕ ${t.days_added} din naye jure/bane.`;
+      if (this.su.notice) msg += `\n✉️ Un students ko notice message bhi jayega.`;
+      msg += '\nBaad mein "Wapas karein" (undo) se purana plan aa sakta hai.';
+      if (!confirm(msg)) return;
+      this.su.applying = true;
+      try {
+        this.su.result = await api('/api/planner/subject-update/apply', jsonOpts('POST', {
+          preview_id: this.su.preview.preview_id, notice_message: this.su.notice ? this.su.noticeMsg : null }));
+        this.su.preview = null;
+        const r = this.su.result;
+        this.toast(r.edit_id ? `✅ ${r.applied.length} students ke ${r.days} din update ho gaye` : 'Kuch update nahi hua', r.edit_id ? 'info' : 'error');
+        if (r.notice && r.notice.total !== undefined) { this.bcJob = r.notice; this.pollBroadcast(); }
+        else if (r.notice?.error) this.toast(r.notice.error, 'error');
+        this.loadSubjects(); this.loadSuHistory(); this.loadPlans();
+      } catch (e) { this.toast(e.message, 'error'); if (/purana/.test(e.message)) this.su.preview = null; }
+      this.su.applying = false;
+    },
+    async suUndo(h) {
+      if (!confirm(`"${h.subject}" ka ye update wapas karein?\nJo din is dauran bhej diye gaye wo waise hi rahenge.`)) return;
+      try {
+        const r = await api(`/api/planner/subject-update/${h.id}/undo`, { method: 'POST' });
+        const u = r.undo_result;
+        this.toast(`↩️ Wapas: ${u.restored + u.removed} din` + (u.not_restored.length ? `, ${u.not_restored.length} nahi ho sake` : ''),
+                   u.not_restored.length ? 'error' : 'info');
+        this.loadSuHistory(); this.loadSubjects(); this.loadPlans();
+      } catch (e) { this.toast(e.message, 'error'); }
     },
 
     // ---------------- ui helpers

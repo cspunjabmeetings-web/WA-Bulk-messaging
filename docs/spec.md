@@ -228,8 +228,7 @@ Settings: `PUT /api/settings` accepts `planner_send_time` and `planner_reminder_
   (very rare).
 
 ## 11. v1.4 (approved 2026-12-24)
-Sections 1–10 describe v1.3. 11.1 and 11.2 are built (phase 10); 11.3 and 11.4 are planned
-(phase 11).
+Sections 1–10 describe v1.3. All of section 11 is built (phases 10 and 11) on branch `feature/v1.4`.
 
 ### 11.1 Daily note ("Important Note / Promotion") ✅
 - Settings: `planner_note` (text, max 1000 chars), `planner_note_date` (the date it applies to),
@@ -276,28 +275,49 @@ Sections 1–10 describe v1.3. 11.1 and 11.2 are built (phase 10); 11.3 and 11.4
   `POST /api/planner/broadcast/test` (`phone`, `message`, `plan_id`).
 - Messages are not stored per day and do not change any `PlanDay`.
 
-### 11.3 Subject-wise bulk update (phase 11, not built yet)
-- **Subjects**: `GET /api/planner/subjects` lists the distinct `Subject` values (trimmed, case
-  ignored) in active and paused plans, with the plans and the count of unsent days for each.
+### 11.3 Subject-wise bulk update ✅
+- **Subjects**: `GET /api/planner/subjects` → `[{subject, key, plan_count, plans: [{id, name, phone,
+  status, number_saved, unsent_days, alone}]}]` for active and paused plans. Cells are split as in
+  11.2; `alone = false` means the plan names the subject only inside combined cells.
 - **Which days change**: only days of the chosen plans whose morning `status` is `pending` or
-  `failed`, and only the rows whose `Subject` matches. Sent, skipped and missed days never change.
-- **Mode A, Find & Replace**: `find` (required), `replace`, `columns` (list, or all task columns),
-  `match_case` (default off). Plain text, not a regex.
-- **Mode B, new sequence**: a sheet with `Din | Topic | Task | Notes` (other columns are kept as
-  task columns). The plan's dates with that subject are ordered; Din *k* belongs to the *k*-th
-  date. For each unsent date, that subject's rows are replaced by the rows of its Din. Fewer Din
-  than dates: the leftover dates lose that subject's rows (a date left empty is skipped). More Din
-  than dates: the extra Din go on the next dates after the subject's last date and before the exam
-  date; if they do not fit, that plan is left unchanged and shown with a warning. A template is at `GET /api/planner/subject-template.xlsx`.
-- **Preview**: `POST /api/planner/subject-update/preview` returns, per plan, each changed day with
-  old and new rows, plus totals and warnings. Nothing is saved.
-- **Apply**: `POST /api/planner/subject-update/apply` with the preview id, under each plan's lock.
-  Optional notice text to the affected students (sent like 11.2).
-- **Undo**: table `plan_edits` (`id, created_at, kind, subject, summary, before JSON {day_id: rows},
-  undone_at`). `POST /api/planner/subject-update/{edit_id}/undo` puts the old rows back on the days
-  that are still unsent and reports any it could not restore.
+  `failed`. Sent, skipped and missed days never change (except a future empty `skipped` day made by
+  an earlier update, which can take extra sequence days). Completed plans are not changed.
+- **Mode A, Find & Replace** (`mode=replace`): `find` (required, ≤500), `replace` (≤1000, may be
+  empty: the text is removed; a cell left empty is removed), `columns` (comma list; empty = all
+  columns except Subject), `match_case` (default off). Plain text, not a regex. Applies to every
+  unsent row that names the subject, including combined cells.
+- **Mode B, new sequence** (`mode=sequence`, `file`): a sheet with a Din column (`Din`, `Day`,
+  `Day no`, `#`, `Sr` …; an empty Din cell = same Din as above; without a Din column every row is
+  the next Din). Din numbers are used for their order only. Subject and Date columns in the sheet
+  are ignored; other columns are content (matched to the plan's columns without case; new ones are
+  added to the plan's task columns). The plan's dates whose rows have exactly that subject are
+  ordered; Din *k* belongs to the *k*-th date. On each unsent date, that subject's rows are replaced
+  (in the same place) by Din *k*'s rows, with the plan's own Subject spelling. Fewer Din than dates:
+  the leftover dates lose those rows; a date left with nothing becomes `skipped` (reminder too).
+  More Din than dates: the extra Din go, one per date, on the dates after the subject's last date
+  (never before today) and before the exam date: a date with no day gets a new `pending` day, an
+  unsent day gets the rows added, a sent day is passed over. If they do not all fit (or no room in
+  366 days without an exam date), that plan is left unchanged with a message. Combined cells are
+  never changed in this mode; a warning says how many such days there are.
+  Template: `GET /api/planner/subject-template.xlsx`.
+- **Preview**: `POST /api/planner/subject-update/preview` (form: `mode`, `subject`, `plan_ids`
+  comma list, and the mode's fields) → `{preview_id, totals {plans, plans_changed, plans_skipped,
+  days_changed, days_cleared, days_added, replacements}, sequence (Mode B summary), plans: [{plan_id,
+  name, skipped, warnings, replacements, add_columns, changes: [{date, kind change|clear|append|new,
+  old, new}]}]}`. Nothing is saved. Previews live in memory for 1 hour (last 20).
+- **Apply**: `POST /api/planner/subject-update/apply` `{preview_id, notice_message}`, under each
+  plan's lock. Each change is checked against the database again (same rows and status; a new date
+  still free); a plan that no longer matches is skipped whole. A preview can be applied once (then
+  410). Result: `{edit_id, applied, skipped, days, notice}`. With `notice_message`, the changed
+  students get it as a broadcast (11.2), `{name}` and `{subject}` filled in.
+- **Undo**: table `plan_edits` (`id, created_at, kind, subject, summary, data, undone_at,
+  undo_result`); `data` keeps, per plan, each changed day's before and after state, the days it
+  created and the task columns before and after. `POST /api/planner/subject-update/{id}/undo`
+  restores a day only if it is still `pending` / `failed` / `skipped` with the rows the update
+  wrote; created days are deleted on the same condition; others are listed in `undo_result.not_restored`.
+  An update can be undone once (then 409). `GET /api/planner/subject-update/history` lists the last 20.
 
-### 11.4 Safety during the update (phase 11, not built yet)
-- `init_db()` copies `data/portal.db` to `data/backups/portal-<date-time>.db` before it adds a
-  table or column.
-- Only new tables and columns; nothing renamed or removed.
+### 11.4 Safety during the update ✅
+- `init_db()` copies `data/portal.db` to `data/backups/portal-<date-time>-before-update.db` (SQLite
+  backup API) before it adds a table or a column. No copy is made when nothing changes.
+- Only new tables and columns; nothing renamed or removed, so v1.3 code still runs on the new database.

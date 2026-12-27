@@ -200,6 +200,7 @@
             <a class="btn btn-ghost" href="/api/planner/template.xlsx">⬇ Template sheet</a>
             <button class="btn btn-ghost" @click="loadPlans()">↻ Refresh</button>
             <button class="btn btn-ghost" @click="openBroadcast()" :disabled="!plans.length">✉️ Students ko message</button>
+            <button class="btn btn-ghost" @click="openSubjectUpdate()" :disabled="!plans.length">🛠 Subject update</button>
             <button class="btn btn-primary" @click="openNewPlan()">＋ New plan</button>
           </div>
         </div>
@@ -523,6 +524,173 @@
             </div>
           </div>
         </template>
+      </div>
+    </template>
+
+    <!-- ---------- v1.4: subject-wise bulk update ---------- -->
+    <template x-if="pView==='subject'">
+      <div>
+        <button class="text-sm text-slate-500 hover:text-slate-900 mb-4" @click="backToPlans()">← All study plans</button>
+        <div class="mb-5">
+          <h2 class="text-xl font-bold">🛠 Subject update</h2>
+          <p class="text-sm text-slate-500">Ek subject ki ghalti bahut se plans mein ek saath theek karein. Sirf woh din badlenge jo abhi bheje nahi gaye. Pehle preview, phir apply – aur zaroorat ho to wapas (undo).</p>
+        </div>
+        <div class="grid lg:grid-cols-5 gap-6">
+          <!-- 1. subject + students -->
+          <div class="lg:col-span-2 card p-6">
+            <h3 class="font-bold text-lg mb-4"><span class="text-brand-600">1.</span> Subject aur students</h3>
+            <span class="label">Subject</span>
+            <select class="input" x-model="su.subject" @change="suPickSubject()">
+              <option value="">— Subject chunein —</option>
+              <template x-for="s in su.subjects" :key="s.key"><option :value="s.key" x-text="s.subject + ' (' + s.plan_count + ' students)'"></option></template>
+            </select>
+            <template x-if="suEntry()">
+              <div class="mt-4">
+                <div class="flex flex-wrap items-center gap-3 text-sm">
+                  <label class="flex items-center gap-2 cursor-pointer font-semibold">
+                    <input type="checkbox" class="h-4 w-4" :checked="suAllSelected()" @change="suSelectAll()" />
+                    <span x-text="'Sab (' + suPlans().length + ')'"></span>
+                  </label>
+                  <select class="input !w-auto !py-1 text-xs" x-model="su.saved"><option value="">Sab</option><option value="saved">✅ Saved</option><option value="not_saved">⚠️ Not saved</option></select>
+                  <span class="flex-1"></span>
+                  <span class="pill bg-brand-100 text-brand-700 normal-case">Chune hue: <b x-text="su.selected.length"></b></span>
+                </div>
+                <div class="mt-3 overflow-auto max-h-[26rem] rounded-lg border divide-y">
+                  <template x-for="p in suPlans()" :key="p.id">
+                    <label class="flex items-center gap-3 p-3 cursor-pointer hover:bg-slate-50" :class="suIsSel(p.id) ? 'bg-brand-50' : ''">
+                      <input type="checkbox" class="h-4 w-4" :checked="suIsSel(p.id)" @change="suToggle(p.id)" />
+                      <div class="flex-1 min-w-0">
+                        <div class="flex flex-wrap items-center gap-2"><span class="font-semibold truncate" x-text="p.name"></span>
+                          <span class="pill" :class="statusClass(p.status)" x-text="p.status"></span>
+                          <span class="pill normal-case" :class="p.number_saved ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'" x-text="p.number_saved ? '✅' : '⚠️'"></span></div>
+                        <div class="text-xs text-slate-500 mt-0.5"><span x-text="p.unsent_days + ' din abhi baqi'"></span>
+                          <span class="text-amber-700" x-show="!p.alone"> · sirf doosre subjects ke saath likha hai</span></div>
+                      </div>
+                    </label>
+                  </template>
+                </div>
+              </div>
+            </template>
+          </div>
+
+          <!-- 2. what to change -->
+          <div class="lg:col-span-3 space-y-6">
+            <div class="card p-6">
+              <h3 class="font-bold text-lg mb-4"><span class="text-brand-600">2.</span> Kya badalna hai</h3>
+              <div class="flex gap-2 mb-5">
+                <button class="btn" :class="su.mode==='replace' ? 'btn-primary' : 'btn-ghost'" @click="su.mode='replace'; suReset()">🔎 Find &amp; Replace</button>
+                <button class="btn" :class="su.mode==='sequence' ? 'btn-primary' : 'btn-ghost'" @click="su.mode='sequence'; suReset()">📋 Naya sequence (sheet)</button>
+              </div>
+              <div x-show="su.mode==='replace'" class="space-y-4">
+                <div class="grid sm:grid-cols-2 gap-4">
+                  <div><span class="label">Ye text dhoondein</span><input class="input" x-model="su.find" @input="suReset()" placeholder="e.g. Lecture 23-45" /></div>
+                  <div><span class="label">Is se badal dein</span><input class="input" x-model="su.replace" @input="suReset()" placeholder="e.g. Lecture 23-30 (khali = hata dein)" /></div>
+                </div>
+                <div>
+                  <span class="label">Kin columns mein? <span class="font-normal text-slate-400">(kuch na chunein = sab mein)</span></span>
+                  <div class="flex flex-wrap gap-2">
+                    <template x-for="c in suColumnChoices()" :key="c">
+                      <button type="button" class="pill normal-case border" :class="su.columns.includes(c) ? 'bg-brand-600 text-white border-brand-600' : 'bg-white text-slate-600'" @click="suToggleColumn(c)" x-text="c"></button>
+                    </template>
+                    <span class="text-xs text-slate-400" x-show="!suColumnChoices().length">Pehle students chunein</span>
+                  </div>
+                </div>
+                <label class="flex items-center gap-2 text-sm cursor-pointer"><input type="checkbox" class="h-4 w-4" x-model="su.matchCase" @change="suReset()" /> Chhote/bare huroof ka farq rakhein (Match case)</label>
+              </div>
+              <div x-show="su.mode==='sequence'" class="space-y-3">
+                <p class="text-sm text-slate-600">Sheet mein <b>Din | Topic | Task | Notes</b> – dates nahi. Har student ke plan mein is subject ki pehli date = Din 1, doosri = Din 2… Jo din bheje ja chuke hain wo nahi badlenge.</p>
+                <a class="text-sm text-brand-700 font-semibold hover:underline" href="/api/planner/subject-template.xlsx">⬇ Sequence template sheet</a>
+                <label class="block border-2 border-dashed rounded-xl p-6 text-center cursor-pointer border-slate-300 hover:border-brand-500">
+                  <input type="file" class="hidden" accept=".xlsx,.xls,.csv" @change="suPickFile($event.target.files[0]); $event.target.value=''" />
+                  <div class="text-2xl mb-1">📋</div>
+                  <div class="font-semibold" x-text="su.fileName || 'Sequence sheet yahan click kar ke chunein'"></div>
+                </label>
+                <p class="text-xs text-slate-500">Din kam hon to bache hue din se ye subject hat jayega (khali din skip). Din zyada hon to extra din subject ki aakhri date ke baad, exam se pehle jore jayenge; jagah na ho to us student ka plan nahi badlega.</p>
+              </div>
+              <div class="mt-5 flex items-center gap-3">
+                <button class="btn btn-primary" :disabled="!suCanPreview()" @click="suPreview()" x-text="su.loading ? 'Dekh raha hoon…' : '👁 Preview'"></button>
+                <span class="text-xs text-slate-500">Preview mein kuch save nahi hota.</span>
+              </div>
+            </div>
+
+            <!-- 3. preview + apply -->
+            <template x-if="su.preview">
+              <div class="card p-6">
+                <h3 class="font-bold text-lg mb-3"><span class="text-brand-600">3.</span> Preview</h3>
+                <div class="flex flex-wrap gap-2 text-xs mb-4">
+                  <span class="pill bg-brand-100 text-brand-700 normal-case">Students badlenge: <b x-text="su.preview.totals.plans_changed"></b></span>
+                  <span class="pill bg-slate-100 text-slate-700 normal-case">Din badlenge: <b x-text="su.preview.totals.days_changed"></b></span>
+                  <span class="pill bg-rose-100 text-rose-700 normal-case" x-show="su.preview.totals.days_cleared">🗑 Khali: <b x-text="su.preview.totals.days_cleared"></b></span>
+                  <span class="pill bg-indigo-100 text-indigo-700 normal-case" x-show="su.preview.totals.days_added">➕ Naye/jure: <b x-text="su.preview.totals.days_added"></b></span>
+                  <span class="pill bg-slate-100 text-slate-700 normal-case" x-show="su.preview.mode==='replace'">Replacements: <b x-text="su.preview.totals.replacements"></b></span>
+                  <span class="pill bg-amber-100 text-amber-800 normal-case" x-show="su.preview.totals.plans_skipped">Nahi badlenge: <b x-text="su.preview.totals.plans_skipped"></b></span>
+                </div>
+                <div x-show="su.preview.sequence" class="text-xs text-slate-500 mb-3" x-text="su.preview.sequence ? 'Sheet: ' + su.preview.sequence.din_count + ' din · columns: ' + su.preview.sequence.columns.join(', ') + (su.preview.sequence.invalid.length ? ' · ⚠️ ' + su.preview.sequence.invalid.length + ' ghalat rows' : '') : ''"></div>
+                <div class="space-y-2 max-h-[34rem] overflow-auto">
+                  <template x-for="pl in su.preview.plans" :key="pl.plan_id">
+                    <details class="rounded-lg border" :open="su.preview.plans.length <= 3 && pl.changes.length > 0">
+                      <summary class="cursor-pointer p-3 flex flex-wrap items-center gap-2">
+                        <b x-text="pl.name"></b>
+                        <span class="pill normal-case" :class="pl.changes.length ? 'bg-brand-100 text-brand-700' : 'bg-amber-100 text-amber-800'"
+                          x-text="pl.changes.length ? pl.changes.length + ' din' : 'nahi badlega'"></span>
+                        <span class="text-xs text-amber-700" x-show="pl.skipped" x-text="pl.skipped"></span>
+                      </summary>
+                      <div class="px-3 pb-3">
+                        <template x-for="w in pl.warnings"><div class="text-xs text-amber-700 mb-2" x-text="'⚠️ ' + w"></div></template>
+                        <div class="text-xs text-slate-500 mb-2" x-show="pl.add_columns.length" x-text="'Naye columns: ' + pl.add_columns.join(', ')"></div>
+                        <table class="w-full text-sm" x-show="pl.changes.length">
+                          <thead class="bg-slate-50 text-left text-xs uppercase text-slate-500"><tr><th class="p-2">Date</th><th class="p-2">Purana</th><th class="p-2">Naya</th></tr></thead>
+                          <tbody>
+                            <template x-for="ch in pl.changes" :key="ch.date">
+                              <tr class="border-t align-top">
+                                <td class="p-2 whitespace-nowrap"><div class="font-semibold" x-text="ch.date_label"></div><div class="text-xs text-slate-500" x-text="ch.day"></div>
+                                  <div class="text-xs mt-1" x-text="suKindLabels[ch.kind]"></div></td>
+                                <td class="p-2 whitespace-pre-wrap text-slate-500" x-html="waFormat(ch.old) || '—'"></td>
+                                <td class="p-2 whitespace-pre-wrap" x-html="waFormat(ch.new) || '<i>khali – skip</i>'"></td>
+                              </tr>
+                            </template>
+                          </tbody>
+                        </table>
+                      </div>
+                    </details>
+                  </template>
+                </div>
+                <div class="mt-5 border-t pt-5 space-y-3">
+                  <label class="flex items-start gap-3 text-sm cursor-pointer"><input type="checkbox" class="mt-1 h-4 w-4" x-model="su.notice" />
+                    <span><b>Badle hue students ko notice bhi bhejein</b> <span class="text-xs text-slate-500">({name}, {subject} likh sakte hain)</span></span></label>
+                  <textarea x-show="su.notice" class="input h-24 resize-y text-sm" maxlength="3000" x-model="su.noticeMsg"></textarea>
+                  <button class="btn btn-primary w-full justify-center py-3" :disabled="!su.preview.totals.plans_changed || su.applying" @click="suApply()"
+                    x-text="su.applying ? 'Update ho raha hai…' : '✅ ' + su.preview.totals.plans_changed + ' students ke ' + su.preview.totals.days_changed + ' din update karein'"></button>
+                </div>
+              </div>
+            </template>
+
+            <template x-if="su.result">
+              <div class="card p-6 border-emerald-200 bg-emerald-50">
+                <div class="font-semibold" x-text="su.result.edit_id ? '✅ ' + su.result.applied.length + ' students ke ' + su.result.days + ' din update ho gaye' : 'Kuch update nahi hua'"></div>
+                <template x-for="sk in su.result.skipped"><div class="text-sm text-amber-800 mt-1" x-text="'⚠️ ' + sk.name + ': ' + sk.reason"></div></template>
+                <div class="text-sm text-slate-600 mt-2" x-show="su.result.notice && su.result.notice.total !== undefined">✉️ Notice ja raha hai – progress "Students ko message" screen par.</div>
+              </div>
+            </template>
+
+            <!-- history + undo -->
+            <div class="card p-6" x-show="su.history.length">
+              <h3 class="font-bold text-lg mb-3">🕘 Pichle updates</h3>
+              <div class="divide-y">
+                <template x-for="h in su.history" :key="h.id">
+                  <div class="py-3 flex flex-wrap items-center gap-3">
+                    <div class="flex-1 min-w-[220px]">
+                      <div class="font-semibold"><span x-text="h.subject"></span> · <span class="font-normal" x-text="h.summary.description"></span></div>
+                      <div class="text-xs text-slate-500" x-text="fmtTime(h.created_at) + ' · ' + h.summary.plans + ' students · ' + h.summary.days + ' din'"></div>
+                      <div class="text-xs text-slate-500" x-show="h.undone_at" x-text="'↩️ Wapas ho chuka (' + fmtTime(h.undone_at) + ')' + (h.undo_result && h.undo_result.not_restored.length ? ' – ' + h.undo_result.not_restored.length + ' din bheje ja chuke the' : '')"></div>
+                    </div>
+                    <button class="btn btn-ghost" x-show="!h.undone_at" @click="suUndo(h)">↩️ Wapas karein</button>
+                  </div>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </template>
 
