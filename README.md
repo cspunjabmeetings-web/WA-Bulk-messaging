@@ -1,4 +1,4 @@
-# WA Bulk Portal — v1.3
+# WA Bulk Portal — v1.4
 
 A small, production-style web portal for sending WhatsApp messages (text + optional image) to a list of numbers from a CSV/Excel file, using **[WasenderAPI](https://wasenderapi.com/api-docs)**. It runs on your own PC like a desktop app (opens in the browser) or on a server.
 
@@ -34,6 +34,16 @@ Send each student **that day's study work every morning** and a **reminder every
   Put `{countdown}` in a template to place the line yourself; `{days_left}`, `{total_days}` and `{exam_date}` also work. Leave the date empty for no countdown.
 - **"Number saved" tag (v1.3)**: a ✅ tick on every plan (in the list and on the plan page) for students who confirmed they saved your number. This follows WhatsApp's policy of messaging only people who know you. Filter the list by *Number save nahi kiya*; the Today card shows how many are left. The tag is only a marker: sending does not depend on it.
 - Uses the same safety as campaigns: blocklist check, random delay between students, 429 waits and retries.
+- **📌 Important Note / Promotion (v1.4)**: a text box at the bottom of the Today card. What you save there is added at the end of every
+  morning (and "sorry") message of that day, after the countdown, by the button and by automatic sending. "Sirf aaj" clears it the next
+  day; "Jab tak main na hataun" keeps it. Night reminders never get it. `{note}` places it yourself in a template.
+- **✉️ Students ko message (v1.4)**: pick planner students by hand, "select all", or with filters (number saved / not saved, status,
+  subject, search) and send one message. Optionally a second message for students who have not saved your number. `{name}`,
+  `{countdown}`, `{days_left}`, `{exam_date}` work. One message per number, blocklist respected, test send first, live progress and Stop.
+- **🛠 Subject update (v1.4)**: fix one subject in many plans at once. Pick the subject and the students, then either
+  **Find & Replace** a text in that subject's rows, or upload a **new day-by-day sequence** (`Din | Topic | Task | Notes`, no dates;
+  ⬇ template on the screen) that goes onto each student's own dates. Only days not sent yet change. **Preview** first, then apply
+  (with an optional notice to those students), and **↩️ Wapas karein** (undo) in the history.
 - ⚠️ Messages only go out **while the portal is running** (PC on, `run.bat` open). For sending that never stops, run it on a server/VPS.
 
 ## Quick start (Windows)
@@ -90,11 +100,21 @@ No tool can promise that WhatsApp will never restrict a number. WasenderAPI conn
 - With a new number, start at 50–100 messages a day and increase slowly
 - Don't send the same text to thousands of strangers
 
+## Updating and going back (v1.4)
+- `main` on GitHub is what runs. Every release is tagged (`v1.3-stable`, `v1.4.0`).
+- Before an update the portal copies `data/portal.db` to `data/backups/` by itself when the database needs a new table or column.
+  Also keep your own copy of `data/` and `.env` outside the folder (they are not on GitHub).
+- **Back to v1.3**: close the portal, run `git checkout v1.3-stable`, put the backup copy back as `data\portal.db`
+  (delete `portal.db-wal` and `portal.db-shm`), start `run.bat`. To return: `git checkout main`.
+- Tests: see `tests/README.md` (mock sender, temporary database).
+
 ## Security
 - Keep the `.env` file and the `data/` folder private. The API key is stored in `data/portal.db`.
 - If you put the portal on a server: set `PORTAL_PASSWORD` and `SECRET_KEY`, and use HTTPS (Nginx/Caddy).
 
 ## Changelog
+- **1.4** Study Planner: daily Important Note / Promotion, message to chosen students (saved / not-saved filter), subject-wise bulk
+  update (find & replace or new sequence) with preview and undo; automatic database backup before a database upgrade (`data/backups/`)
 - **1.3** Study Planner: final exam countdown at the end of every message; "number saved" tag with a filter
 - **1.2** Study Planner tab: date-wise plan per student, morning message + night reminder, apology catch-up after downtime, template sheet, default times in Settings
 - **1.1** Blocklist tab, 'Skipped' count in reports, phone search accepts 03xx format, uvicorn without extras (Python 3.15 install fix)

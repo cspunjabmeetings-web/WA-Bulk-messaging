@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Iterator
 
 from sqlalchemy import create_engine, event
@@ -55,8 +56,51 @@ def get_db() -> Iterator[Session]:
 def init_db() -> None:
     from app import models  # noqa: F401  (register models)
 
+    if _schema_change_needed():
+        backup_database("before-update")
     Base.metadata.create_all(engine)
     _add_missing_columns()
+
+
+def _schema_change_needed() -> bool:
+    """True when this code will add a table or a column to an existing database."""
+    from sqlalchemy import inspect
+
+    db_file = settings.data_dir / "portal.db"
+    if not db_file.exists() or db_file.stat().st_size == 0:
+        return False
+    insp = inspect(engine)
+    tables = set(insp.get_table_names())
+    if not tables:
+        return False
+    if any(t not in tables for t in Base.metadata.tables):
+        return True
+    for table, columns in _NEW_COLUMNS.items():
+        if table in tables:
+            have = {c["name"] for c in insp.get_columns(table)}
+            if any(name not in have for name in columns):
+                return True
+    return False
+
+
+def backup_database(reason: str = "manual") -> Path | None:
+    """Consistent copy of portal.db (SQLite backup API, safe while the portal runs) in data/backups/."""
+    import sqlite3
+    from datetime import datetime
+
+    src = settings.data_dir / "portal.db"
+    if not src.exists():
+        return None
+    folder = settings.data_dir / "backups"
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / f"portal-{datetime.now():%Y-%m-%d_%H%M%S}-{reason}.db"
+    s, d = sqlite3.connect(src), sqlite3.connect(dest)
+    try:
+        s.backup(d)
+    finally:
+        d.close()
+        s.close()
+    return dest
 
 
 # Columns added after a table already existed (create_all never changes an existing table).

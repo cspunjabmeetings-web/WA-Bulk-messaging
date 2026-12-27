@@ -195,10 +195,12 @@ DEFAULT_CATCHUP_TEMPLATE = (
 )
 COUNTDOWN_KEYS = ["countdown", "days_left", "total_days", "exam_date"]
 PLACEHOLDER_HELP = {
-    "message": ["name", "date", "day", "tasks", *COUNTDOWN_KEYS],
+    "message": ["name", "date", "day", "tasks", *COUNTDOWN_KEYS, "note"],
     "reminder": ["name", "date", "day", "tasks", *COUNTDOWN_KEYS],
-    "catchup": ["name", "missed_count", "missed_tasks", "today_tasks", *COUNTDOWN_KEYS],
+    "catchup": ["name", "missed_count", "missed_tasks", "today_tasks", *COUNTDOWN_KEYS, "note"],
+    "broadcast": ["name", *COUNTDOWN_KEYS],
 }
+SUBJECT_HEADER_NAMES = {"subject", "subjects", "mazmoon", "course", "course code", "course_code", "مضمون"}
 WHATSAPP_LIMIT = 4000  # WhatsApp allows 4096; keep a little room
 
 
@@ -260,12 +262,26 @@ def countdown_vars(exam: Exam | None, on: date) -> dict:
             "total_days": str(exam.total_days(on)), "exam_date": fmt_date(exam.date)}
 
 
+def note_block(note: str) -> str:
+    """The daily "Important Note / Promotion" as it appears in the message ('' for no note)."""
+    note = (note or "").strip()
+    return f"📌 *Important Note:*\n{note}" if note else ""
+
+
+def _has(template: str, key: str) -> bool:
+    return re.search(r"\{\s*" + key + r"\s*\}", template, re.IGNORECASE) is not None
+
+
 def _finish(template: str, variables: dict) -> str:
-    """Fill the template; the countdown goes at the end unless the template places {countdown} itself."""
+    """Fill the template. The countdown, then the daily note, go at the end, unless the template
+    places {countdown} / {note} itself."""
+    variables = {**variables, "note": variables.get("note", "")}
     text = render_message(template, variables)
     line = variables.get("countdown", "")
-    if line and "{countdown}" not in template.lower():
+    if line and not _has(template, "countdown"):
         text = f"{text}\n\n{line}"
+    if variables["note"] and not _has(template, "note"):
+        text = f"{text}\n\n{variables['note']}"
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
@@ -277,9 +293,9 @@ def _vars(name: str, d: date, rows: list[dict], columns: list[str], exam: Exam |
 
 
 def render_day(template: str, name: str, d: date, rows: list[dict], columns: list[str],
-               exam: Exam | None = None) -> str:
+               exam: Exam | None = None, note: str = "") -> str:
     template = template or DEFAULT_MESSAGE_TEMPLATE
-    return _finish(template, _vars(name, d, rows, columns, exam))
+    return _finish(template, {**_vars(name, d, rows, columns, exam), "note": note_block(note)})
 
 
 def render_reminder(template: str, name: str, d: date, rows: list[dict], columns: list[str],
@@ -290,7 +306,7 @@ def render_reminder(template: str, name: str, d: date, rows: list[dict], columns
 
 def render_catchup(template: str, name: str, missed: list[tuple[date, list[dict]]],
                    today: tuple[date, list[dict]] | None, columns: list[str],
-                   exam: Exam | None = None, on: date | None = None) -> str:
+                   exam: Exam | None = None, on: date | None = None, note: str = "") -> str:
     missed_blocks = "\n\n".join(f"📌 *Pichla kaam – {fmt_date(d)} ({day_name(d)})*\n{format_tasks(rows, columns)}"
                                 for d, rows in missed)
     if today:
@@ -302,7 +318,45 @@ def render_catchup(template: str, name: str, missed: list[tuple[date, list[dict]
     return _finish(template or DEFAULT_CATCHUP_TEMPLATE, {
         "name": name, "missed_count": str(len(missed)),
         "missed_tasks": missed_blocks, "today_tasks": today_block, **countdown_vars(exam, on),
+        "note": note_block(note),
     })
+
+
+def render_broadcast(template: str, name: str, exam: Exam | None, on: date) -> str:
+    """A one-off message to a planner student. Placeholders only where written (no automatic countdown)."""
+    text = render_message(template, {"name": name, **countdown_vars(exam, on)})
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def subject_key(value) -> str:
+    """'  cs101 ' and 'CS101' are the same subject."""
+    return " ".join(str(value or "").split()).casefold()
+
+
+def row_subject(row: dict) -> str:
+    """The Subject cell of a sheet row ('' when the sheet has no Subject column)."""
+    for k, v in row.items():
+        if str(k).strip().casefold() in SUBJECT_HEADER_NAMES and str(v or "").strip():
+            return " ".join(str(v).split())
+    return ""
+
+
+_SUBJECT_SPLIT = re.compile(r"\s*(?:[+,/&;|]|\band\b)\s*", re.IGNORECASE)
+
+
+def split_subjects(cell: str) -> list[str]:
+    """'CS201 + CS101, ENG101' -> ['CS201', 'CS101', 'ENG101'] (one cell can name several subjects)."""
+    return [part for part in (" ".join(x.split()) for x in _SUBJECT_SPLIT.split(cell or "")) if part]
+
+
+def plan_subjects(days_rows) -> list[str]:
+    """Distinct subjects in a plan (first spelling kept), sorted. Combined cells are split."""
+    seen: dict[str, str] = {}
+    for rows in days_rows:
+        for row in rows or []:
+            for sub in split_subjects(row_subject(row)):
+                seen.setdefault(subject_key(sub), sub)
+    return sorted(seen.values(), key=str.casefold)
 
 
 def split_message(text: str, limit: int = WHATSAPP_LIMIT) -> list[str]:

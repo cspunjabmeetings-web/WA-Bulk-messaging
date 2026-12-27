@@ -169,3 +169,19 @@ class PlanDay(Base):
     reminder_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     plan: Mapped[StudyPlan] = relationship(back_populates="days")
+
+
+class PlanEdit(Base):
+    """v1.4: one subject-wise bulk update, with what each changed day looked like before (for undo)."""
+
+    __tablename__ = "plan_edits"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    kind: Mapped[str] = mapped_column(String(20))            # "replace" (find & replace) | "sequence"
+    subject: Mapped[str] = mapped_column(String(200))
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)  # counts + short description for the history list
+    # {"plans": {plan_id: {"name", "days": [{"day_id", "before": {...}, "after": {...}}], "created": [...]}}}
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+    undone_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    undo_result: Mapped[dict | None] = mapped_column(JSON, nullable=True)

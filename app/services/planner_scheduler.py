@@ -57,6 +57,8 @@ class PlannerScheduler:
         self.last_tick: datetime | None = None
         self.job: dict | None = None             # the "send to everyone now" button run
         self._job_task: asyncio.Task | None = None
+        self.broadcast: dict | None = None       # v1.4: "message to students" run
+        self._bc_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------- lifecycle
     def start(self) -> None:
@@ -156,6 +158,7 @@ class PlannerScheduler:
                                                         PlanDay.day <= today).order_by(PlanDay.day)))
             blocked = blocklist.is_blocked(db, plan.phone)
             todays_row = db.scalars(select(PlanDay).where(PlanDay.plan_id == plan_id, PlanDay.day == today)).first()
+            note = settings_store.active_note(settings_store.load(db), today)
 
         sent = 0
         if force == "morning" and not due:
@@ -188,10 +191,10 @@ class PlannerScheduler:
                     text = planner.render_catchup(p.catchup_template, p.name,
                                                   [(d.day, d.rows) for d in missed],
                                                   (todays.day, todays.rows) if todays else None, p.columns,
-                                                  exam=p.exam, on=today)
+                                                  exam=p.exam, on=today, note=note)
                 else:
                     text = planner.render_day(p.message_template, p.name, todays.day, todays.rows, p.columns,
-                                              exam=p.exam)
+                                              exam=p.exam, note=note)
                 ok, error = await self._send_and_record(client, p, batch, text, max_retries,
                                                         late_ids={d.id for d in missed})
                 sent += ok
@@ -305,11 +308,22 @@ class PlannerScheduler:
     def job_running(self) -> bool:
         return bool(self._job_task and not self._job_task.done())
 
+    def broadcast_running(self) -> bool:
+        return bool(self._bc_task and not self._bc_task.done())
+
+    def busy(self) -> str | None:
+        """Why a new background run cannot start now (None = free). One run at a time keeps the number safe."""
+        if self.job_running():
+            return "Pehle wala bhejna (aaj ka plan / reminder) abhi chal raha hai."
+        if self.broadcast_running():
+            return "Students ko message abhi ja raha hai. Wo khatam hone dein ya rok dein."
+        return None
+
     def start_bulk(self, kind: str) -> dict:
         """Start sending today's plan (kind="morning") or tonight's reminder (kind="reminder")
         to every active student, now. Runs in the background; progress is in self.job."""
-        if self.job_running():
-            raise RuntimeError("Pehle wala bhejna abhi chal raha hai.")
+        if reason := self.busy():
+            raise RuntimeError(reason)
         with session_scope() as db:
             plans = [(p.id, p.student_name, p.phone) for p in db.scalars(
                 select(StudyPlan).where(StudyPlan.status == PlanStatus.ACTIVE.value).order_by(StudyPlan.id))]
@@ -366,6 +380,77 @@ class PlannerScheduler:
             job["finished_at"] = planner.local_now().isoformat(timespec="seconds")
             log.info("Bulk %s: %s sent, %s failed of %s", kind, job["sent"], job["failed"], job["total"])
 
+    # ------------------------------------------------------------- v1.4: message to chosen students
+    def start_broadcast(self, recipients: list[dict]) -> dict:
+        """recipients: [{plan_id, name, phone, text, group}], one per phone number, already rendered.
+        Sent one by one in the background with the Settings delay; progress is in self.broadcast."""
+        if reason := self.busy():
+            raise RuntimeError(reason)
+        self.broadcast = {"running": True, "stop": False, "total": len(recipients), "done": 0, "sent": 0,
+                          "failed": 0, "blocked": 0, "current": None, "results": [], "error": None,
+                          "started_at": planner.local_now().isoformat(timespec="seconds"), "finished_at": None}
+        self._bc_task = asyncio.create_task(self._run_broadcast(recipients), name="planner-broadcast")
+        return self.broadcast
+
+    def stop_broadcast(self) -> None:
+        if self.broadcast and self.broadcast_running():
+            self.broadcast["stop"] = True
+
+    async def _run_broadcast(self, recipients: list[dict]) -> None:
+        job = self.broadcast
+        client: WasenderClient | None = None
+        try:
+            with session_scope() as db:
+                cfg = settings_store.load(db)
+            client = make_client(cfg.api_key)
+            last_sent = False
+            for r in recipients:
+                if job["stop"] or self._stop.is_set():
+                    job["error"] = "Aap ne rok diya."
+                    break
+                with session_scope() as db:
+                    blocked = blocklist.is_blocked(db, r["phone"])
+                result = {"plan_id": r["plan_id"], "name": r["name"], "phone": r["phone"],
+                          "group": r.get("group"), "result": "blocked", "error": None}
+                if not blocked:
+                    if last_sent:   # random delay between two students, like every other send
+                        lo, hi = sorted((cfg.min_delay_sec, cfg.max_delay_sec))
+                        end = asyncio.get_running_loop().time() + random.uniform(lo, hi)
+                        while not job["stop"] and asyncio.get_running_loop().time() < end:
+                            await asyncio.sleep(0.5)
+                        if job["stop"]:
+                            job["error"] = "Aap ne rok diya."
+                            break
+                    job["current"] = r["name"]
+                    try:
+                        await deliver(client, r["phone"], r["text"])
+                        result["result"] = "sent"
+                        last_sent = True
+                    except WasenderError as exc:
+                        result["result"], result["error"] = "failed", exc.message
+                        if exc.is_auth_error:
+                            job["results"].append(result)
+                            job["done"] += 1
+                            job["failed"] += 1
+                            job["error"] = ("WhatsApp session disconnect hai ya API key ghalat hai. Settings mein "
+                                            "'Test connection' karein, phir dobara bhejein.")
+                            break
+                job["results"].append(result)
+                job["done"] += 1
+                job[result["result"]] += 1   # "sent" / "failed" / "blocked" counters
+        except WasenderError as exc:
+            job["error"] = exc.message
+        except Exception as exc:  # show it in the UI instead of failing silently
+            log.exception("Planner broadcast crashed")
+            job["error"] = f"Unexpected error: {exc}"
+        finally:
+            if client is not None:
+                await client.close()
+            job["running"], job["current"] = False, None
+            job["finished_at"] = planner.local_now().isoformat(timespec="seconds")
+            log.info("Broadcast: %s sent, %s failed, %s blocked of %s",
+                     job["sent"], job["failed"], job["blocked"], job["total"])
+
     # ------------------------------------------------------------- manual send (from the UI)
     async def send_now(self, day_id: int, kind: str) -> dict:
         """Send one day's morning message or reminder right now (the 'Send now' button)."""
@@ -378,9 +463,12 @@ class PlannerScheduler:
             cfg = settings_store.load(db)
             if blocklist.is_blocked(db, plan.phone):
                 raise WasenderError("Ye number blocklist mein hai.", status_code=409)
-        render = planner.render_reminder if kind == "reminder" else planner.render_day
-        template = p.reminder_template if kind == "reminder" else p.message_template
-        text = render(template, p.name, day.day, day.rows, p.columns, exam=p.exam)
+        if kind == "reminder":
+            text = planner.render_reminder(p.reminder_template, p.name, day.day, day.rows, p.columns, exam=p.exam)
+        else:
+            note = settings_store.active_note(cfg, planner.local_now().date())
+            text = planner.render_day(p.message_template, p.name, day.day, day.rows, p.columns, exam=p.exam,
+                                      note=note)
         async with self.lock(p.id):
             async with make_client(cfg.api_key) as client:
                 msg_id = await deliver(client, p.phone, text)

@@ -192,17 +192,23 @@ Settings: `PUT /api/settings` accepts `planner_send_time` and `planner_reminder_
   shows a progress bar, the current student, a Stop button, and a result table (click a name to
   open that plan).
 - **List**: one card per plan with name, status, number, date range, times, the next message
-  (or last error) and progress; buttons Template sheet, Refresh, New plan. A banner warns that the
-  portal must be running.
-- **New plan**: (1) name and number → (2) upload the sheet, with stats, date column, task columns,
+  (or last error), the exam countdown (when an exam date is set) and progress; buttons Template
+  sheet, Refresh, New plan. Each card has a **☐ Number saved? / ✅ Number saved** toggle that does
+  not open the plan. Filter chips above the list: all / ⚠️ not saved / ✅ saved, each with a count.
+  A banner shows whether automatic sending is ON or OFF. The Today card also shows
+  "⚠️ Number save nahi kiya: N", which opens the "not saved" filter.
+- **New plan**: (1) name, number, final exam date (optional; the last one used is pre-filled,
+  with "N din baqi" shown under it) and a "student saved the number" checkbox → (2) upload the sheet, with stats, date column, task columns,
   invalid rows and a per-day table → (3) times, with "make this the default" → (4) three templates
   with placeholder chips and Default buttons. On the right, a WhatsApp-style preview
   (Morning / Night / Apology tabs), a test send of the shown preview, and **Activate**.
-- **Detail**: actions Pause/Resume, Edit, New sheet, Report, Delete. It shows stats, progress,
+- **Detail**: the header has the number-saved toggle and the exam countdown (or a hint to set the
+  exam date). Actions: Pause/Resume, Edit (which also sets or clears the exam date), New sheet, Report,
+  Delete. It shows stats, progress,
   filters (all / upcoming / sent / failed+missed / skipped) and a day table with tasks, morning
   status (late 🙏 badge, time, error) and reminder status, plus Send now / Send again and
   "Reminder abhi" for today. It refreshes every 20 s.
-- **Settings**: a "Study Planner – default time" card.
+- **Settings**: a "Study Planner" card with automatic sending ON/OFF and the default times.
 
 ## 9. Constants
 | Name | Value | Where |
@@ -220,3 +226,98 @@ Settings: `PUT /api/settings` accepts `planner_send_time` and `planner_reminder_
 - The planner has no daily limit of its own; the volume is 2 messages per student per day.
 - A crash between "sent to WhatsApp" and "saved in DB" could resend that one message after a restart
   (very rare).
+
+## 11. v1.4 (approved 2026-12-24)
+Sections 1–10 describe v1.3. All of section 11 is built (phases 10 and 11) on branch `feature/v1.4`.
+
+### 11.1 Daily note ("Important Note / Promotion") ✅
+- Settings: `planner_note` (text, max 1000 chars), `planner_note_date` (the date it applies to),
+  `planner_note_mode` (`today` | `until_cleared`, default `today`).
+- The note is active when it is not empty and either the mode is `until_cleared` or
+  `planner_note_date` is today.
+- When active, it is added to every **morning** and **catch-up** message of that day, sent by the
+  scheduler, the "send to everyone" button or "Send now":
+  ```
+  …tasks…
+
+  ⏳ countdown line
+
+  📌 *Important Note:*
+  <note>
+  ```
+  If the template contains `{note}`, the note goes there instead and is not added at the end.
+  Reminders do not get the note.
+- Saving an empty note removes it. The note is trimmed; max 1000 characters (422 above that).
+- UI: a text box with the mode switch at the bottom of the Today card, a status pill, a sample of
+  how it will look, and the note in the live previews.
+- API: `GET /api/planner/note` → `{note, mode, date, active, block, today, max_length}`;
+  `PUT /api/planner/note` with `{note, mode}`.
+
+### 11.2 Message to students ✅
+- Recipients: plans chosen by hand or by filter: `number_saved` (all / saved / not saved), subject,
+  status (`active` by default, `paused`, or both), and a name or number search. The subject filter
+  uses `subjects` from `GET /plans`: the distinct values of the `Subject` column (header names
+  `subject`, `subjects`, `mazmoon`, `course`, `course code`), split on `+ , / & ; |` and "and",
+  compared without case.
+- Text: `message` for everyone, or also `message_not_saved` (when not blank, students without ✅
+  get that one). Placeholders `{name}`, `{countdown}`, `{days_left}`, `{total_days}`,
+  `{exam_date}`, filled from the student's plan; nothing is added automatically. Max 3000 chars.
+- One message per phone number: if a number has more than one chosen plan, it gets one message
+  (the first plan's name).
+- Sending: a background job like `send-all` (one at a time with the Settings delay, blocklisted
+  numbers skipped, Stop also during the delay, a per-student result `sent` / `blocked` / `failed`
+  with the group). It stops early on a 401/403 session error. Only one planner job (send-all or
+  broadcast) runs at a time; a second start gives 409. The job lives in memory only.
+- A test send of the rendered text (with a chosen student's data) to any number first.
+- API: `POST /api/planner/broadcast` (`plan_ids`, `message`, `message_not_saved`) → the job plus
+  `duplicates`; `GET /api/planner/broadcast` (progress); `POST /api/planner/broadcast/stop`;
+  `POST /api/planner/broadcast/render` (`plan_id`, `message` → `text`);
+  `POST /api/planner/broadcast/test` (`phone`, `message`, `plan_id`).
+- Messages are not stored per day and do not change any `PlanDay`.
+
+### 11.3 Subject-wise bulk update ✅
+- **Subjects**: `GET /api/planner/subjects` → `[{subject, key, plan_count, plans: [{id, name, phone,
+  status, number_saved, unsent_days, alone}]}]` for active and paused plans. Cells are split as in
+  11.2; `alone = false` means the plan names the subject only inside combined cells.
+- **Which days change**: only days of the chosen plans whose morning `status` is `pending` or
+  `failed`. Sent, skipped and missed days never change (except a future empty `skipped` day made by
+  an earlier update, which can take extra sequence days). Completed plans are not changed.
+- **Mode A, Find & Replace** (`mode=replace`): `find` (required, ≤500), `replace` (≤1000, may be
+  empty: the text is removed; a cell left empty is removed), `columns` (comma list; empty = all
+  columns except Subject), `match_case` (default off). Plain text, not a regex. Applies to every
+  unsent row that names the subject, including combined cells.
+- **Mode B, new sequence** (`mode=sequence`, `file`): a sheet with a Din column (`Din`, `Day`,
+  `Day no`, `#`, `Sr` …; an empty Din cell = same Din as above; without a Din column every row is
+  the next Din). Din numbers are used for their order only. Subject and Date columns in the sheet
+  are ignored; other columns are content (matched to the plan's columns without case; new ones are
+  added to the plan's task columns). The plan's dates whose rows have exactly that subject are
+  ordered; Din *k* belongs to the *k*-th date. On each unsent date, that subject's rows are replaced
+  (in the same place) by Din *k*'s rows, with the plan's own Subject spelling. Fewer Din than dates:
+  the leftover dates lose those rows; a date left with nothing becomes `skipped` (reminder too).
+  More Din than dates: the extra Din go, one per date, on the dates after the subject's last date
+  (never before today) and before the exam date: a date with no day gets a new `pending` day, an
+  unsent day gets the rows added, a sent day is passed over. If they do not all fit (or no room in
+  366 days without an exam date), that plan is left unchanged with a message. Combined cells are
+  never changed in this mode; a warning says how many such days there are.
+  Template: `GET /api/planner/subject-template.xlsx`.
+- **Preview**: `POST /api/planner/subject-update/preview` (form: `mode`, `subject`, `plan_ids`
+  comma list, and the mode's fields) → `{preview_id, totals {plans, plans_changed, plans_skipped,
+  days_changed, days_cleared, days_added, replacements}, sequence (Mode B summary), plans: [{plan_id,
+  name, skipped, warnings, replacements, add_columns, changes: [{date, kind change|clear|append|new,
+  old, new}]}]}`. Nothing is saved. Previews live in memory for 1 hour (last 20).
+- **Apply**: `POST /api/planner/subject-update/apply` `{preview_id, notice_message}`, under each
+  plan's lock. Each change is checked against the database again (same rows and status; a new date
+  still free); a plan that no longer matches is skipped whole. A preview can be applied once (then
+  410). Result: `{edit_id, applied, skipped, days, notice}`. With `notice_message`, the changed
+  students get it as a broadcast (11.2), `{name}` and `{subject}` filled in.
+- **Undo**: table `plan_edits` (`id, created_at, kind, subject, summary, data, undone_at,
+  undo_result`); `data` keeps, per plan, each changed day's before and after state, the days it
+  created and the task columns before and after. `POST /api/planner/subject-update/{id}/undo`
+  restores a day only if it is still `pending` / `failed` / `skipped` with the rows the update
+  wrote; created days are deleted on the same condition; others are listed in `undo_result.not_restored`.
+  An update can be undone once (then 409). `GET /api/planner/subject-update/history` lists the last 20.
+
+### 11.4 Safety during the update ✅
+- `init_db()` copies `data/portal.db` to `data/backups/portal-<date-time>-before-update.db` (SQLite
+  backup API) before it adds a table or a column. No copy is made when nothing changes.
+- Only new tables and columns; nothing renamed or removed, so v1.3 code still runs on the new database.

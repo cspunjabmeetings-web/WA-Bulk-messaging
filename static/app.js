@@ -53,6 +53,17 @@ function portal() {
     dayStatusLabels: { pending: 'Pending', sent: 'Sent', failed: 'Failed', skipped: 'Skipped', missed: 'Missed' },
     previewKinds: [['message', '☀️ Subah'], ['reminder', '🌙 Raat'], ['catchup', '🙏 Maazrat']],
     dayFilters: [['', 'all'], ['upcoming', 'upcoming'], ['sent', 'sent'], ['problems', 'failed / missed'], ['skipped', 'skipped']],
+    // v1.4: daily note + message to students
+    pNote: null, noteForm: { note: '', mode: 'today' }, noteSaving: false,
+    bc: { saved: '', status: 'active', subject: '', q: '', selected: [], message: '', split: false, messageNotSaved: '',
+          testPhone: '', testing: false, sending: false },
+    bcPreview: { main: '', not_saved: '' }, bcRenderTimer: null, bcJob: null, bcJobPoller: null,
+    bcLabels: { sent: '✅ Bhej diya', failed: '❌ Failed', blocked: '⛔ Blocklist – nahi bheja' },
+    // v1.4: subject-wise bulk update
+    su: { subjects: [], subject: '', selected: [], saved: '', mode: 'replace', find: '', replace: '', columns: [],
+          matchCase: false, file: null, fileName: '', preview: null, loading: false, applying: false,
+          notice: false, noticeMsg: '', history: [], result: null },
+    suKindLabels: { change: '✏️ Badla', clear: '🗑 Khali (skip)', append: '➕ Jora', new: '🆕 Naya din' },
 
     async init() {
       const h = location.hash.replace('#', '');
@@ -292,6 +303,7 @@ function portal() {
     async loadPlans() {
       try { this.plans = await api('/api/planner/plans'); } catch (e) { this.toast(e.message, 'error'); }
       this.loadToday();
+      this.loadNote();
     },
     async loadToday() {
       try {
@@ -540,6 +552,247 @@ function portal() {
     fmtTime(iso) {
       if (!iso) return '';
       return new Date(/[zZ]|[+-]\d\d:\d\d$/.test(iso) ? iso : iso + 'Z').toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+    },
+
+    // ---------------- v1.4: daily "Important Note / Promotion"
+    async loadNote() {
+      try {
+        const n = await api('/api/planner/note');
+        const dirty = this.pNote && this.noteForm.note !== (this.pNote.active ? this.pNote.note : '');
+        this.pNote = n;
+        if (!dirty) this.noteForm = { note: n.active ? n.note : '', mode: n.mode || 'today' };
+      } catch (e) { /* the card still works without it */ }
+    },
+    noteDirty() {
+      if (!this.pNote) return false;
+      const saved = this.pNote.active ? this.pNote.note : '';
+      return this.noteForm.note.trim() !== saved.trim() || (this.noteForm.note.trim() && this.noteForm.mode !== this.pNote.mode);
+    },
+    async saveNote(clear = false) {
+      if (clear && !confirm('Note hata dein? Aage ke messages mein nahi jayega.')) return;
+      this.noteSaving = true;
+      try {
+        this.pNote = await api('/api/planner/note', jsonOpts('PUT', { note: clear ? '' : this.noteForm.note, mode: this.noteForm.mode }));
+        this.noteForm = { note: this.pNote.active ? this.pNote.note : '', mode: this.pNote.mode };
+        this.toast(this.pNote.active ? '📌 Note save ho gaya – aaj ke har subah wale message ke aakhir mein jayega' : 'Note hata diya');
+      } catch (e) { this.toast(e.message, 'error'); }
+      this.noteSaving = false;
+    },
+
+    // ---------------- v1.4: message to chosen students
+    openBroadcast() {
+      this.closePlan();
+      this.pView = 'broadcast';
+      this.bc.selected = [];
+      this.bcPreview = { main: '', not_saved: '' };
+      if (!this.plans.length) this.loadPlans();
+      this.loadBroadcastStatus();
+    },
+    async loadBroadcastStatus() {
+      try { const j = await api('/api/planner/broadcast'); if (j.total !== undefined) { this.bcJob = j; if (j.running) this.pollBroadcast(); } }
+      catch (e) { /* ignore */ }
+    },
+    bcSubjects() {
+      const seen = new Map();
+      this.plans.forEach(p => (p.subjects || []).forEach(s => { const k = s.toLowerCase(); if (!seen.has(k)) seen.set(k, s); }));
+      return [...seen.values()].sort((a, b) => a.localeCompare(b));
+    },
+    bcPlans() {
+      const f = this.bc, q = f.q.trim().toLowerCase(), sub = f.subject.toLowerCase();
+      return this.plans.filter(p =>
+        (f.status === 'all' ? p.status !== 'completed' : p.status === f.status)
+        && (f.saved === '' || (f.saved === 'saved') === !!p.number_saved)
+        && (!sub || (p.subjects || []).some(s => s.toLowerCase() === sub))
+        && (!q || p.student_name.toLowerCase().includes(q) || p.phone.includes(q.replace(/\D/g, '').replace(/^0+/, '') || '~')));
+    },
+    subjectsLabel(p) {
+      const all = p.subjects || [], sub = this.bc.subject.toLowerCase();
+      const first = all.filter(s => s.toLowerCase() === sub).concat(all.filter(s => s.toLowerCase() !== sub));
+      return first.slice(0, 5).join(', ') + (all.length > 5 ? ` +${all.length - 5}` : '');
+    },
+    bcIsSel(id) { return this.bc.selected.includes(id); },
+    bcToggle(id) {
+      const i = this.bc.selected.indexOf(id);
+      if (i >= 0) this.bc.selected.splice(i, 1); else this.bc.selected.push(id);
+      this.bcRender();
+    },
+    bcAllVisibleSelected() { const v = this.bcPlans(); return v.length > 0 && v.every(p => this.bcIsSel(p.id)); },
+    bcSelectVisible() {
+      const v = this.bcPlans();
+      if (this.bcAllVisibleSelected()) this.bc.selected = this.bc.selected.filter(id => !v.some(p => p.id === id));
+      else v.forEach(p => { if (!this.bcIsSel(p.id)) this.bc.selected.push(p.id); });
+      this.bcRender();
+    },
+    bcClear() { this.bc.selected = []; this.bcRender(); },
+    bcChosen() { return this.plans.filter(p => this.bcIsSel(p.id)); },
+    bcStats() {
+      const chosen = this.bcChosen(), phones = new Set(), out = { total: chosen.length, unique: 0, saved: 0, not_saved: 0, blocked: 0 };
+      chosen.forEach(p => {
+        if (phones.has(p.phone)) return;
+        phones.add(p.phone); out.unique++;
+        out[p.number_saved ? 'saved' : 'not_saved']++;
+        if (p.blocked) out.blocked++;
+      });
+      return out;
+    },
+    bcUsesSplit() { return this.bc.split && this.bc.messageNotSaved.trim().length > 0; },
+    bcRender(delay = 350) {
+      clearTimeout(this.bcRenderTimer);
+      this.bcRenderTimer = setTimeout(async () => {
+        const chosen = this.bcChosen();
+        const first = this.bcUsesSplit() ? chosen.find(p => p.number_saved) : chosen[0];
+        const firstNot = chosen.find(p => !p.number_saved);
+        const one = async (plan, message) => message.trim()
+          ? (await api('/api/planner/broadcast/render', jsonOpts('POST', { plan_id: plan?.id || null, message }))).text : '';
+        try {
+          this.bcPreview = {
+            main: await one(first || (this.bcUsesSplit() ? null : firstNot), this.bc.message),
+            not_saved: this.bcUsesSplit() ? await one(firstNot, this.bc.messageNotSaved) : '',
+          };
+        } catch (e) { this.toast(e.message, 'error'); }
+      }, delay);
+    },
+    insertBcVar(ref, field, key) {
+      const el = document.getElementById(ref), token = `{${key}}`;
+      const s = el?.selectionStart ?? this.bc[field].length;
+      this.bc[field] = this.bc[field].slice(0, s) + token + this.bc[field].slice(el?.selectionEnd ?? s);
+      this.$nextTick(() => { if (el) { el.focus(); el.selectionStart = el.selectionEnd = s + token.length; } });
+      this.bcRender(0);
+    },
+    bcCanSend() { return this.bc.selected.length > 0 && this.bc.message.trim() && !this.bcJob?.running && !this.pJobRunning(); },
+    async bcTest(which = 'main') {
+      const message = which === 'not_saved' ? this.bc.messageNotSaved : this.bc.message;
+      if (!message.trim()) return this.toast('Pehle message likhein', 'error');
+      const chosen = this.bcChosen();
+      const sample = which === 'not_saved' ? chosen.find(p => !p.number_saved) : (this.bcUsesSplit() ? chosen.find(p => p.number_saved) : chosen[0]);
+      this.bc.testing = true;
+      try {
+        const r = await api('/api/planner/broadcast/test', jsonOpts('POST', { phone: this.bc.testPhone, message, plan_id: sample?.id || null }));
+        this.toast(`Test ${r.phone} par bhej diya ✅`);
+      } catch (e) { this.toast(e.message, 'error'); }
+      this.bc.testing = false;
+    },
+    async bcSend() {
+      const st = this.bcStats();
+      let msg = `${st.unique} students ko ye message abhi bhejein?`;
+      if (this.bcUsesSplit()) msg += `\n✅ Saved: ${st.saved} (pehla message) · ⚠️ Not saved: ${st.not_saved} (doosra message)`;
+      if (st.total > st.unique) msg += `\n${st.total - st.unique} plans ka number same hai – un ko ek hi message jayega.`;
+      if (st.blocked) msg += `\n⛔ ${st.blocked} blocklist mein hain – un ko nahi jayega.`;
+      msg += `\nAndazan waqt: ${this.bulkEstimate(st.unique - st.blocked)}. Is dauran portal band na karein.`;
+      if (!confirm(msg)) return;
+      this.bc.sending = true;
+      try {
+        this.bcJob = await api('/api/planner/broadcast', jsonOpts('POST', {
+          plan_ids: this.bc.selected, message: this.bc.message,
+          message_not_saved: this.bcUsesSplit() ? this.bc.messageNotSaved : null,
+        }));
+        this.pollBroadcast();
+      } catch (e) { this.toast(e.message, 'error'); }
+      this.bc.sending = false;
+    },
+    pollBroadcast() {
+      clearInterval(this.bcJobPoller);
+      this.bcJobPoller = setInterval(async () => {
+        try { this.bcJob = await api('/api/planner/broadcast'); } catch (e) { return; }
+        if (!this.bcJob.running) {
+          clearInterval(this.bcJobPoller);
+          this.toast(`Mukammal: ${this.bcJob.sent} ko bhej diya` + (this.bcJob.failed ? `, ${this.bcJob.failed} failed` : ''),
+                     this.bcJob.failed || this.bcJob.error ? 'error' : 'info');
+        }
+      }, 1500);
+    },
+    async bcStop() {
+      try { this.bcJob = await api('/api/planner/broadcast/stop', { method: 'POST' }); this.toast('Rok raha hoon…'); }
+      catch (e) { this.toast(e.message, 'error'); }
+    },
+
+    // ---------------- v1.4: subject-wise bulk update
+    async openSubjectUpdate() {
+      this.closePlan();
+      this.pView = 'subject';
+      Object.assign(this.su, { subject: '', selected: [], preview: null, result: null, find: '', replace: '', file: null, fileName: '',
+        noticeMsg: 'Assalam o Alaikum {name}! Aap ke {subject} study plan mein kuch tabdeeli ki gayi hai. Aane wale dinon ke messages naye plan ke mutabiq honge.' });
+      if (!this.plans.length) this.loadPlans();
+      await Promise.all([this.loadSubjects(), this.loadSuHistory()]);
+    },
+    async loadSubjects() {
+      try { this.su.subjects = await api('/api/planner/subjects'); } catch (e) { this.toast(e.message, 'error'); }
+    },
+    async loadSuHistory() {
+      try { this.su.history = await api('/api/planner/subject-update/history'); } catch (e) { /* ignore */ }
+    },
+    suEntry() { return this.su.subjects.find(s => s.key === this.su.subject) || null; },
+    suPickSubject() { this.su.selected = []; this.suReset(); },
+    suPlans() {
+      const e = this.suEntry(); if (!e) return [];
+      return e.plans.filter(p => this.su.saved === '' || (this.su.saved === 'saved') === p.number_saved);
+    },
+    suIsSel(id) { return this.su.selected.includes(id); },
+    suToggle(id) { const i = this.su.selected.indexOf(id); if (i >= 0) this.su.selected.splice(i, 1); else this.su.selected.push(id); this.suReset(); },
+    suAllSelected() { const v = this.suPlans(); return v.length > 0 && v.every(p => this.suIsSel(p.id)); },
+    suSelectAll() {
+      const v = this.suPlans();
+      if (this.suAllSelected()) this.su.selected = this.su.selected.filter(id => !v.some(p => p.id === id));
+      else v.forEach(p => { if (!this.suIsSel(p.id)) this.su.selected.push(p.id); });
+      this.suReset();
+    },
+    suColumnChoices() {
+      const skip = ['subject', 'subjects', 'mazmoon', 'course', 'course code', 'course_code'];
+      const seen = new Map();
+      this.plans.filter(p => this.su.selected.includes(p.id))
+        .forEach(p => (p.task_columns || []).forEach(c => { const k = c.toLowerCase(); if (!skip.includes(k) && !seen.has(k)) seen.set(k, c); }));
+      return [...seen.values()];
+    },
+    suToggleColumn(c) { const i = this.su.columns.indexOf(c); if (i >= 0) this.su.columns.splice(i, 1); else this.su.columns.push(c); this.suReset(); },
+    suReset() { this.su.preview = null; this.su.result = null; },
+    suPickFile(f) { if (!f) return; this.su.file = f; this.su.fileName = f.name; this.suReset(); },
+    suCanPreview() {
+      if (!this.su.subject || !this.su.selected.length || this.su.loading) return false;
+      return this.su.mode === 'replace' ? this.su.find.trim().length > 0 : !!this.su.file;
+    },
+    async suPreview() {
+      const fd = new FormData();
+      fd.append('mode', this.su.mode); fd.append('subject', this.suEntry()?.subject || this.su.subject);
+      fd.append('plan_ids', this.su.selected.join(','));
+      if (this.su.mode === 'replace') {
+        fd.append('find', this.su.find); fd.append('replace', this.su.replace);
+        fd.append('columns', this.su.columns.join(',')); fd.append('match_case', this.su.matchCase ? 'true' : 'false');
+      } else fd.append('file', this.su.file);
+      this.su.loading = true; this.su.result = null;
+      try { this.su.preview = await api('/api/planner/subject-update/preview', { method: 'POST', body: fd }); }
+      catch (e) { this.toast(e.message, 'error'); }
+      this.su.loading = false;
+    },
+    async suApply() {
+      const t = this.su.preview.totals;
+      let msg = `${t.plans_changed} students ke ${t.days_changed} din badlein?`;
+      if (t.days_cleared) msg += `\n🗑 ${t.days_cleared} din khali ho kar skip honge.`;
+      if (t.days_added) msg += `\n➕ ${t.days_added} din naye jure/bane.`;
+      if (this.su.notice) msg += `\n✉️ Un students ko notice message bhi jayega.`;
+      msg += '\nBaad mein "Wapas karein" (undo) se purana plan aa sakta hai.';
+      if (!confirm(msg)) return;
+      this.su.applying = true;
+      try {
+        this.su.result = await api('/api/planner/subject-update/apply', jsonOpts('POST', {
+          preview_id: this.su.preview.preview_id, notice_message: this.su.notice ? this.su.noticeMsg : null }));
+        this.su.preview = null;
+        const r = this.su.result;
+        this.toast(r.edit_id ? `✅ ${r.applied.length} students ke ${r.days} din update ho gaye` : 'Kuch update nahi hua', r.edit_id ? 'info' : 'error');
+        if (r.notice && r.notice.total !== undefined) { this.bcJob = r.notice; this.pollBroadcast(); }
+        else if (r.notice?.error) this.toast(r.notice.error, 'error');
+        this.loadSubjects(); this.loadSuHistory(); this.loadPlans();
+      } catch (e) { this.toast(e.message, 'error'); if (/purana/.test(e.message)) this.su.preview = null; }
+      this.su.applying = false;
+    },
+    async suUndo(h) {
+      if (!confirm(`"${h.subject}" ka ye update wapas karein?\nJo din is dauran bhej diye gaye wo waise hi rahenge.`)) return;
+      try {
+        const r = await api(`/api/planner/subject-update/${h.id}/undo`, { method: 'POST' });
+        const u = r.undo_result;
+        this.toast(`↩️ Wapas: ${u.restored + u.removed} din` + (u.not_restored.length ? `, ${u.not_restored.length} nahi ho sake` : ''),
+                   u.not_restored.length ? 'error' : 'info');
+        this.loadSuHistory(); this.loadSubjects(); this.loadPlans();
+      } catch (e) { this.toast(e.message, 'error'); }
     },
 
     // ---------------- ui helpers
