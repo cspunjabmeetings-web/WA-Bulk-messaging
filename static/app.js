@@ -317,12 +317,12 @@ function portal() {
       const sec = Math.max(0, (n || 0) - 1) * avg + (n || 0) * 2;
       return sec < 90 ? `${Math.ceil(sec)} sec` : `${Math.ceil(sec / 60)} min`;
     },
-    async sendAll(kind) {
-      const n = kind === 'reminder' ? this.pToday.reminder_ready : this.pToday.morning_due;
+    async sendAll(kind, retry = false) {
+      const n = retry ? this.pToday['retry_' + kind] : kind === 'reminder' ? this.pToday.reminder_ready : this.pToday.morning_due;
       const what = kind === 'reminder' ? 'aaj raat ka reminder' : 'aaj ka study plan';
-      if (!confirm(`${n} students ko ${what} abhi bhejein?\nAndazan waqt: ${this.bulkEstimate(n)}. Is dauran portal band na karein.`)) return;
+      if (!confirm(`${n} ${retry ? 'failed ' : ''}students ko ${what} ${retry ? 'dobara' : 'abhi'} bhejein?\nAndazan waqt: ${this.bulkEstimate(n)}. Is dauran portal band na karein.`)) return;
       try {
-        this.pJob = await api(`/api/planner/send-all?kind=${kind}`, { method: 'POST' });
+        this.pJob = await api(`/api/planner/send-all?kind=${kind}&retry=${retry}`, { method: 'POST' });
         this.pJobHidden = false;
         this.pollJob();
       } catch (e) { this.toast(e.message, 'error'); }

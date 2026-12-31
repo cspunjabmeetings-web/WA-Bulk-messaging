@@ -252,7 +252,7 @@ class PlannerScheduler:
             self._on_error(p.id, exc)
             if exc.is_auth_error:
                 self._set_days(ids, error=exc.message)  # stays pending; goes out once the session is back
-                return 0, f"WhatsApp session / API key: {exc.message}"
+                return 0, f"WhatsApp session / API key / subscription: {exc.message}"
             with session_scope() as db:
                 for d in db.scalars(select(PlanDay).where(PlanDay.id.in_(ids))):
                     d.attempts += 1
@@ -277,7 +277,7 @@ class PlannerScheduler:
     # ------------------------------------------------------------- helpers
     def _on_error(self, plan_id: int, exc: WasenderError) -> None:
         self._backoff[plan_id] = utcnow() + ERROR_BACKOFF
-        prefix = "WhatsApp session / API key ka masla" if exc.is_auth_error else "Message nahi gaya"
+        prefix = "WhatsApp session / API key / subscription ka masla" if exc.is_auth_error else "Message nahi gaya"
         self._plan_error(plan_id, f"{prefix}: {exc.message}")
 
     @staticmethod
@@ -319,25 +319,47 @@ class PlannerScheduler:
             return "Students ko message abhi ja raha hai. Wo khatam hone dein ya rok dein."
         return None
 
-    def start_bulk(self, kind: str) -> dict:
+    def start_bulk(self, kind: str, retry: bool = False) -> dict:
         """Start sending today's plan (kind="morning") or tonight's reminder (kind="reminder")
-        to every active student, now. Runs in the background; progress is in self.job."""
+        to every active student, now. Runs in the background; progress is in self.job.
+        retry=True: only the students whose message of today failed."""
         if reason := self.busy():
             raise RuntimeError(reason)
         with session_scope() as db:
-            plans = [(p.id, p.student_name, p.phone) for p in db.scalars(
-                select(StudyPlan).where(StudyPlan.status == PlanStatus.ACTIVE.value).order_by(StudyPlan.id))]
-        self.job = {"kind": kind, "running": True, "stop": False, "total": len(plans), "done": 0,
+            query = (failed_today_query(kind, planner.local_now().date()) if retry
+                     else select(StudyPlan).where(StudyPlan.status == PlanStatus.ACTIVE.value))
+            plans = [(p.id, p.student_name, p.phone) for p in db.scalars(query.order_by(StudyPlan.id))]
+        self.job = {"kind": kind, "retry": retry, "running": True, "stop": False, "total": len(plans), "done": 0,
                     "sent": 0, "failed": 0, "current": None, "results": [], "error": None,
                     "started_at": planner.local_now().isoformat(timespec="seconds"), "finished_at": None}
-        self._job_task = asyncio.create_task(self._run_bulk(kind, plans), name=f"planner-bulk-{kind}")
+        self._job_task = asyncio.create_task(self._run_bulk(kind, plans, retry), name=f"planner-bulk-{kind}")
         return self.job
+
+    @staticmethod
+    def _reopen_failed(plan_id: int, kind: str) -> None:
+        """Retry button: put today's failed message back to pending. Called one student at a time, just before
+        sending, so students not reached yet stay "failed" if the run is stopped."""
+        today = planner.local_now().date()
+        with session_scope() as db:
+            plan = db.get(StudyPlan, plan_id)
+            day = db.scalars(select(PlanDay).where(PlanDay.plan_id == plan_id, PlanDay.day == today)).first()
+            if not plan or not day or plan.status == PlanStatus.PAUSED.value:
+                return
+            if kind == "morning" and day.status == FAILED:
+                day.status, day.attempts, day.error = PENDING, 0, None
+                if day.reminder_status == SKIPPED:
+                    day.reminder_status = PENDING   # skipped only because the morning message failed
+            elif kind == "reminder" and day.status == SENT and day.reminder_status == FAILED:
+                day.reminder_status, day.reminder_error = PENDING, None
+            else:
+                return   # sent by hand in the meantime
+            plan.status = PlanStatus.ACTIVE.value   # a failed last day may have closed the plan
 
     def stop_bulk(self) -> None:
         if self.job and self.job_running():
             self.job["stop"] = True
 
-    async def _run_bulk(self, kind: str, plans: list[tuple[int, str, str]]) -> None:
+    async def _run_bulk(self, kind: str, plans: list[tuple[int, str, str]], retry: bool = False) -> None:
         job = self.job
         client: WasenderClient | None = None
         try:
@@ -351,6 +373,8 @@ class PlannerScheduler:
                 job["current"] = name
                 self.clear_backoff(pid)
                 async with self.lock(pid):
+                    if retry:
+                        self._reopen_failed(pid, kind)
                     out = await self._process_plan(client, pid, cfg.max_retries, force=kind)
                     self._complete_if_done(pid)
                 result = out.get(kind) or "nothing"
@@ -360,8 +384,8 @@ class PlannerScheduler:
                 job["sent"] += result in ("sent", "catchup")
                 job["failed"] += result == "failed"
                 if out.get("auth_error") or (out.get("error") or "").startswith("WhatsApp session"):
-                    job["error"] = ("WhatsApp session disconnect hai ya API key ghalat hai. Settings mein "
-                                    "'Test connection' karein, phir dobara button dabayein.")
+                    job["error"] = ("WhatsApp session disconnect hai, API key ghalat hai ya WasenderAPI ki payment "
+                                    "baqi hai. Theek kar ke dobara button dabayein.")
                     break
                 if out["sent"] and i < len(plans) - 1:
                     lo, hi = sorted((cfg.min_delay_sec, cfg.max_delay_sec))
@@ -432,8 +456,8 @@ class PlannerScheduler:
                             job["results"].append(result)
                             job["done"] += 1
                             job["failed"] += 1
-                            job["error"] = ("WhatsApp session disconnect hai ya API key ghalat hai. Settings mein "
-                                            "'Test connection' karein, phir dobara bhejein.")
+                            job["error"] = ("WhatsApp session disconnect hai, API key ghalat hai ya WasenderAPI ki "
+                                            "payment baqi hai. Theek kar ke dobara bhejein.")
                             break
                 job["results"].append(result)
                 job["done"] += 1
@@ -500,6 +524,15 @@ class _PlanInfo:
         self.catchup_template = plan.catchup_template
         self.columns = list(plan.task_columns or [])
         self.exam = plan_exam(plan)
+
+
+def failed_today_query(kind: str, today):
+    """Plans (not paused) whose morning message / reminder of today failed: what the retry button sends."""
+    query = select(StudyPlan).join(PlanDay, PlanDay.plan_id == StudyPlan.id).where(
+        PlanDay.day == today, StudyPlan.status != PlanStatus.PAUSED.value)
+    if kind == "reminder":
+        return query.where(PlanDay.status == SENT, PlanDay.reminder_status == FAILED)
+    return query.where(PlanDay.status == FAILED)
 
 
 def plan_exam(plan: StudyPlan) -> "planner.Exam | None":

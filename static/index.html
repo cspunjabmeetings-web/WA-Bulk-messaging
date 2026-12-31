@@ -229,6 +229,12 @@
               <button class="btn btn-ghost justify-center" :disabled="!pToday?.reminder_ready || pJobRunning()" @click="sendAll('reminder')">
                 <span x-text="'🌙 Raat ka reminder sab ko (' + (pToday?.reminder_ready || 0) + ')'"></span>
               </button>
+              <button class="btn btn-danger justify-center" x-show="pToday?.retry_morning" :disabled="pJobRunning()" @click="sendAll('morning', true)">
+                <span x-text="'🔁 Failed plan dobara bhejo (' + (pToday?.retry_morning || 0) + ')'"></span>
+              </button>
+              <button class="btn btn-danger justify-center" x-show="pToday?.retry_reminder" :disabled="pJobRunning()" @click="sendAll('reminder', true)">
+                <span x-text="'🔁 Failed reminder dobara bhejo (' + (pToday?.retry_reminder || 0) + ')'"></span>
+              </button>
               <div class="text-xs text-slate-500 text-center" x-show="pToday?.morning_due && !pJobRunning()" x-text="'Andazan waqt: ' + bulkEstimate(pToday?.morning_due)"></div>
             </div>
           </div>
@@ -265,7 +271,7 @@
             <div class="mt-5 border-t pt-5">
               <div class="flex items-center justify-between text-sm mb-2">
                 <span class="font-semibold">
-                  <span x-text="pJob.kind==='reminder' ? '🌙 Reminder' : '📤 Aaj ka plan'"></span> –
+                  <span x-text="(pJob.retry ? '🔁 ' : '') + (pJob.kind==='reminder' ? '🌙 Reminder' : '📤 Aaj ka plan')"></span> –
                   <span x-show="pJob.running" x-text="'bhej raha hoon… ' + (pJob.current ? '(' + pJob.current + ')' : '')"></span>
                   <span x-show="!pJob.running">mukammal</span>
                 </span>

@@ -42,8 +42,15 @@ class WasenderError(Exception):
         return self.status_code is None or self.status_code >= 500 or self.status_code == 429
 
     @property
+    def is_billing_error(self) -> bool:
+        """WasenderAPI subscription unpaid / expired (e.g. "Your subscription is past due, ...")."""
+        text = self.message.lower()
+        return self.status_code == 402 or "subscription is" in text or "payment method" in text
+
+    @property
     def is_auth_error(self) -> bool:
-        return self.status_code in (401, 403)
+        """The whole account cannot send (key, session or unpaid subscription): stop, do not blame the student."""
+        return self.status_code in (401, 403) or self.is_billing_error
 
 
 @dataclass

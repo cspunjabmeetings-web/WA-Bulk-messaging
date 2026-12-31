@@ -18,7 +18,7 @@ from app.db import get_db
 from app.models import DayStatus, PlanDay, PlanStatus, StudyPlan
 from app.services import blocklist, planner, settings_store
 from app.services.contacts import ContactFileError, normalize_phone
-from app.services.planner_scheduler import deliver, plan_exam, scheduler
+from app.services.planner_scheduler import failed_today_query, deliver, plan_exam, scheduler
 from app.services.settings_store import TIME_RE
 from app.services.wasender import WasenderError, make_client
 
@@ -495,19 +495,22 @@ def today_summary(db: Session = Depends(get_db)):
                 counts["reminder_sent"] += 1
             elif todays.reminder_status == PENDING:
                 counts["reminder_ready"] += 1
+    for kind in ("morning", "reminder"):   # what the retry buttons would send
+        counts[f"retry_{kind}"] = sum(not blocklist.is_blocked(db, p.phone)
+                                      for p in db.scalars(failed_today_query(kind, today)))
     return {"date": today.isoformat(), "date_label": planner.fmt_date(today), "day": planner.day_name(today),
             **counts, "job": scheduler.job}
 
 
 @router.post("/send-all")
-async def send_all(kind: str = "morning", db: Session = Depends(get_db)):
+async def send_all(kind: str = "morning", retry: bool = False, db: Session = Depends(get_db)):
     if kind not in ("morning", "reminder"):
         raise HTTPException(422, "kind must be morning or reminder")
     cfg = settings_store.load(db)
     if not cfg.api_key and not settings.wasender_mock:
         raise HTTPException(400, "Pehle Settings mein WasenderAPI API key add karein.")
     try:
-        return scheduler.start_bulk(kind)
+        return scheduler.start_bulk(kind, retry=retry)
     except RuntimeError as exc:
         raise HTTPException(409, str(exc))
 

@@ -113,6 +113,8 @@ No tool can promise that WhatsApp will never restrict a number. WasenderAPI conn
 - If you put the portal on a server: set `PORTAL_PASSWORD` and `SECRET_KEY`, and use HTTPS (Nginx/Caddy).
 
 ## Changelog
+- **1.4.1** Study Planner: 🔁 buttons send today's failed plans / reminders again; an unpaid WasenderAPI subscription now stops the
+  run and keeps the messages pending instead of marking every student failed
 - **1.4** Study Planner: daily Important Note / Promotion, message to chosen students (saved / not-saved filter), subject-wise bulk
   update (find & replace or new sequence) with preview and undo; automatic database backup before a database upgrade (`data/backups/`)
 - **1.3** Study Planner: final exam countdown at the end of every message; "number saved" tag with a filter
