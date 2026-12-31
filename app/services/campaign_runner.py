@@ -23,10 +23,11 @@ from app.db import session_scope
 from app.models import Campaign, CampaignStatus, Recipient, RecipientStatus, utcnow
 from app.services import blocklist, settings_store
 from app.services.contacts import render_message
-from app.services.wasender import WasenderClient, WasenderError, make_client
+from app.services.wasender import WasenderClient, WasenderError, is_video, make_client
 
 log = logging.getLogger("runner")
-IMAGE_URL_TTL = timedelta(hours=20)  # Wasender media URLs live 24h; refresh a bit earlier
+MEDIA_URL_TTL = timedelta(hours=20)  # Wasender media URLs live 24h; refresh a bit earlier
+UPLOAD_ATTEMPTS = 3                   # a big video on a weak connection may need another try
 
 
 class CampaignRunner:
@@ -100,22 +101,41 @@ class CampaignRunner:
                 return True
             await asyncio.sleep(min(0.5, remaining))
 
-    async def _ensure_image_url(self, client: WasenderClient, campaign_id: int) -> str | None:
+    async def _ensure_media(self, client: WasenderClient, campaign_id: int) -> dict[str, str]:
+        """send_message arguments for the campaign's attachment ({} = text only). The file is uploaded once and
+        again when its link gets old. The image_* columns hold the image or the video (told apart by extension)."""
         with session_scope() as db:
             c = db.get(Campaign, campaign_id)
             path, url, uploaded = c.image_path, c.image_public_url, c.image_uploaded_at
         if not path:
-            return None
-        if url and uploaded and utcnow() - uploaded.replace(tzinfo=uploaded.tzinfo or timezone.utc) < IMAGE_URL_TTL:
-            return url
+            return {}
+        key = "video_url" if is_video(path) else "image_url"
+        if url and uploaded and utcnow() - uploaded.replace(tzinfo=uploaded.tzinfo or timezone.utc) < MEDIA_URL_TTL:
+            return {key: url}
         from pathlib import Path
 
-        url = await client.upload_media(Path(path))
+        self._note(campaign_id, "⏳ Image / video WasenderAPI par upload ho rahi hai. Is ke baad bhejna shuru hoga…")
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            try:
+                url = await client.upload_media(Path(path))
+                break
+            except WasenderError as exc:
+                if exc.is_auth_error or not exc.is_retryable or attempt == UPLOAD_ATTEMPTS:
+                    raise WasenderError(f"Image / video upload nahi hui: {exc.message}", exc.status_code) from exc
+                log.warning("Campaign %s: upload try %s failed: %s", campaign_id, attempt, exc.message)
+                if not await self._sleep_interruptible(campaign_id, exc.retry_after or 5 * attempt):
+                    self._note(campaign_id, None)
+                    return {}   # paused / cancelled: the caller checks the flag before sending
         with session_scope() as db:
             c = db.get(Campaign, campaign_id)
-            c.image_public_url, c.image_uploaded_at = url, utcnow()
-        log.info("Campaign %s: image uploaded -> %s", campaign_id, url)
-        return url
+            c.image_public_url, c.image_uploaded_at, c.last_error = url, utcnow(), None
+        log.info("Campaign %s: media uploaded -> %s", campaign_id, url)
+        return {key: url}
+
+    @staticmethod
+    def _note(campaign_id: int, text: str | None) -> None:
+        with session_scope() as db:
+            db.get(Campaign, campaign_id).last_error = text
 
     @staticmethod
     def _sent_today(campaign_id: int) -> int:
@@ -133,7 +153,6 @@ class CampaignRunner:
         client = make_client(cfg.api_key)
         sent_in_batch = 0
         try:
-            image_url = await self._ensure_image_url(client, campaign_id)
             sent_today = self._sent_today(campaign_id)
 
             while True:
@@ -151,6 +170,11 @@ class CampaignRunner:
                                  f"or raise the limit in Settings.")
                     return
 
+                # Checked for every number, so a campaign longer than a day never uses an expired link.
+                media = await self._ensure_media(client, campaign_id)
+                if campaign_id in self._stop_flags:   # paused / cancelled during the upload
+                    continue
+
                 with session_scope() as db:
                     rec = db.scalars(select(Recipient).where(
                         Recipient.campaign_id == campaign_id,
@@ -167,7 +191,7 @@ class CampaignRunner:
                     rid, phone, variables = rec.id, rec.phone, dict(rec.variables or {})
 
                 text = render_message(template, variables) if template else None
-                ok = await self._send_one(client, campaign_id, rid, phone, text, image_url, cfg.max_retries)
+                ok = await self._send_one(client, campaign_id, rid, phone, text, media, cfg.max_retries)
                 if ok is None:          # interrupted while waiting (pause/cancel)
                     continue
                 if ok:
@@ -194,11 +218,11 @@ class CampaignRunner:
             self._stop_flags.pop(campaign_id, None)
 
     async def _send_one(self, client: WasenderClient, campaign_id: int, rid: int, phone: str,
-                        text: str | None, image_url: str | None, max_retries: int) -> bool | None:
+                        text: str | None, media: dict[str, str], max_retries: int) -> bool | None:
         attempts = 0
         while True:
             try:
-                result = await client.send_message(phone, text=text, image_url=image_url)
+                result = await client.send_message(phone, text=text, **media)
                 self._mark(rid, RecipientStatus.SENT, attempts + 1, message_id=result.message_id)
                 return True
             except WasenderError as exc:

@@ -1,8 +1,10 @@
 """WasenderAPI client.
 
 Docs: https://wasenderapi.com/api-docs
-  POST /api/send-message   {to, text, imageUrl?}          Bearer <session API key>
-  POST /api/upload         {base64: "data:<mime>;base64,..."} -> {success, publicUrl}  (URL valid 24h)
+  POST /api/send-message   {to, text, imageUrl? | videoUrl?}   Bearer <session API key>
+  POST /api/upload         raw file body + Content-Type -> {success, publicUrl}  (URL valid 24h)
+                           (images go as {base64: "data:<mime>;base64,..."})
+  Limits: image 5 MB, video 50 MB (MP4 / 3GPP)
   GET  /api/status         -> {status: "connected" | ...}
 Rate limits: 429 body contains `retry_after` (seconds); headers X-RateLimit-*.
 """
@@ -22,6 +24,20 @@ import httpx
 from app.config import settings
 
 log = logging.getLogger("wasender")
+
+VIDEO_MIME = {".mp4": "video/mp4", ".3gp": "video/3gpp"}
+VIDEO_UPLOAD_TIMEOUT = httpx.Timeout(30, write=120, read=300)   # per network step, not for the whole file
+VIDEO_SEND_TIMEOUT = httpx.Timeout(30, read=180)                # WasenderAPI may fetch the video before it answers
+
+
+def is_video(path: str | Path | None) -> bool:
+    return bool(path) and Path(path).suffix.lower() in VIDEO_MIME
+
+
+async def _file_chunks(path: Path, size: int = 256 * 1024):
+    with path.open("rb") as f:
+        while chunk := await asyncio.to_thread(f.read, size):
+            yield chunk
 
 
 class WasenderError(Exception):
@@ -124,21 +140,39 @@ class WasenderClient:
         return data
 
     async def upload_media(self, file_path: Path) -> str:
-        mime = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
-        b64 = base64.b64encode(file_path.read_bytes()).decode()
-        data, _ = await self._request("POST", "/api/upload", json={"base64": f"data:{mime};base64,{b64}"})
+        if is_video(file_path):   # streamed from disk: base64 would make a 50 MB video 67 MB
+            data, _ = await self._request(
+                "POST", "/api/upload", content=_file_chunks(file_path), timeout=VIDEO_UPLOAD_TIMEOUT,
+                headers={"Content-Type": VIDEO_MIME[file_path.suffix.lower()],
+                         "Content-Length": str(file_path.stat().st_size)})
+        else:
+            mime = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+            b64 = base64.b64encode(file_path.read_bytes()).decode()
+            data, _ = await self._request("POST", "/api/upload", json={"base64": f"data:{mime};base64,{b64}"})
         url = data.get("publicUrl") or (data.get("data") or {}).get("publicUrl")
         if not url:
             raise WasenderError(f"Upload succeeded but no publicUrl returned: {data}")
         return url
 
-    async def send_message(self, to: str, text: str | None = None, image_url: str | None = None) -> SendResult:
+    async def send_message(self, to: str, text: str | None = None, image_url: str | None = None,
+                           video_url: str | None = None) -> SendResult:
         payload: dict = {"to": to}
         if text:
             payload["text"] = text
         if image_url:
             payload["imageUrl"] = image_url
-        data, resp = await self._request("POST", "/api/send-message", json=payload)
+        kw: dict = {}
+        if video_url:
+            payload["videoUrl"] = video_url
+            kw["timeout"] = VIDEO_SEND_TIMEOUT
+        try:
+            data, resp = await self._request("POST", "/api/send-message", json=payload, **kw)
+        except WasenderError as exc:
+            if video_url and isinstance(exc.__cause__, httpx.ReadTimeout):
+                # It may have been delivered. 408 is not retried, so nobody gets the video twice.
+                raise WasenderError("WasenderAPI ne jawab nahi diya. Video shayad chali gayi ho: dobara bhejne se "
+                                    "pehle WhatsApp par check karein.", status_code=408) from exc
+            raise
         inner = data.get("data") if isinstance(data.get("data"), dict) else {}
         msg_id = inner.get("msgId") or inner.get("id") or data.get("msgId")
         remaining = resp.headers.get("X-RateLimit-Remaining")
@@ -163,7 +197,8 @@ class MockWasenderClient(WasenderClient):
         await asyncio.sleep(0.2)
         return f"https://mock.wasenderapi.local/media/{uuid.uuid4()}{file_path.suffix}"
 
-    async def send_message(self, to: str, text: str | None = None, image_url: str | None = None) -> SendResult:
+    async def send_message(self, to: str, text: str | None = None, image_url: str | None = None,
+                           video_url: str | None = None) -> SendResult:
         await asyncio.sleep(random.uniform(0.05, 0.25))
         roll = random.random()
         if roll < 0.03:

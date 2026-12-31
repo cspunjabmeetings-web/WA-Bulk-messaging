@@ -137,13 +137,14 @@
           </div>
 
           <div class="mt-5">
-            <span class="label">Image (optional · JPG/PNG · max 5 MB)</span>
+            <span class="label">Image ya video (optional · JPG/PNG max 5 MB · MP4/3GP max 50 MB)</span>
             <div class="flex items-center gap-3">
-              <label class="btn btn-ghost cursor-pointer">🖼️ Choose image
-                <input type="file" class="hidden" accept="image/png,image/jpeg" @change="pickImage($event.target.files[0]); $event.target.value=''" />
+              <label class="btn btn-ghost cursor-pointer">🖼️ Image / 🎬 video chunein
+                <input type="file" class="hidden" accept="image/png,image/jpeg,video/mp4,video/3gpp,.mp4,.3gp" @change="pickImage($event.target.files[0]); $event.target.value=''" />
               </label>
               <template x-if="imageUrl">
-                <div class="flex items-center gap-2"><img :src="imageUrl" class="h-12 w-12 rounded-lg object-cover border" />
+                <div class="flex flex-wrap items-center gap-2"><img x-show="!isVideo" :src="isVideo ? '' : imageUrl" class="h-12 w-12 rounded-lg object-cover border" />
+                  <span class="text-sm text-slate-600" x-text="(isVideo ? '🎬 ' : '') + (imageFile?.name || '') + ' · ' + mediaSize()"></span>
                   <button class="text-sm text-rose-600 font-semibold" @click="clearImage()">Remove</button></div>
               </template>
             </div>
@@ -157,7 +158,8 @@
           <div class="bg-[#075e54] text-white px-4 py-3 text-sm font-semibold">Preview</div>
           <div class="wa-bg p-4 min-h-[220px]">
             <div class="bg-[#d9fdd3] rounded-lg rounded-tr-none shadow-sm p-1.5 ml-auto max-w-[85%]" x-show="form.message || imageUrl">
-              <img x-show="imageUrl" :src="imageUrl" class="rounded-md w-full mb-1" />
+              <template x-if="imageUrl && !isVideo"><img :src="imageUrl" class="rounded-md w-full mb-1" /></template>
+              <template x-if="imageUrl && isVideo"><video :src="imageUrl" controls preload="metadata" class="rounded-md w-full mb-1"></video></template>
               <div class="px-1.5 pb-1 text-[0.9rem] whitespace-pre-wrap break-words" x-html="waFormat(renderPreview())"></div>
               <div class="text-[10px] text-slate-500 text-right px-1">now ✓✓</div>
             </div>
@@ -177,7 +179,7 @@
                 <input class="input" x-model="testPhone" placeholder="03xx xxxxxxx" />
                 <button class="btn btn-ghost whitespace-nowrap" :disabled="!testPhone || testing" @click="sendTest()" x-text="testing?'…':'Send test'"></button>
               </div>
-              <p class="text-xs text-slate-400 mt-1">Test sends text only, with {placeholders} filled from the first row.</p>
+              <p class="text-xs text-slate-400 mt-1">Test mein text ke saath image / video bhi jati hai ({placeholders} pehli row se). Bari video mein kuch minute lag sakte hain.</p>
             </div>
           </div>
         </div>

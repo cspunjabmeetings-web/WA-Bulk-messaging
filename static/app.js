@@ -27,7 +27,7 @@ function portal() {
 
     // new campaign
     drag: false, uploading: false, preview: null, phoneColumn: '',
-    form: { name: '', message: '' }, imageFile: null, imageUrl: null,
+    form: { name: '', message: '' }, imageFile: null, imageUrl: null, isVideo: false,
     creating: false, testPhone: '', testing: false,
 
     // campaigns
@@ -152,15 +152,18 @@ function portal() {
       this.$nextTick(() => { el.focus(); el.selectionStart = el.selectionEnd = s + token.length; });
     },
 
-    // ---------------- image
+    // ---------------- image / video
     pickImage(file) {
       if (!file) return;
-      if (!/^image\/(png|jpe?g)$/.test(file.type)) return this.toast('Only JPG or PNG images', 'error');
-      if (file.size > 5 * 1024 * 1024) return this.toast('Image must be under 5 MB', 'error');
+      const video = /\.(mp4|3gp)$/i.test(file.name);
+      if (/\.mov$/i.test(file.name)) return this.toast('MOV video nahi chalti. Pehle MP4 mein convert karein.', 'error');
+      if (!video && !/^image\/(png|jpe?g)$/.test(file.type)) return this.toast('Sirf JPG/PNG image ya MP4/3GP video', 'error');
+      if (file.size > (video ? 50 : 5) * 1024 * 1024) return this.toast(video ? 'Video 50 MB se choti honi chahiye' : 'Image 5 MB se choti honi chahiye', 'error');
       this.clearImage();
-      this.imageFile = file; this.imageUrl = URL.createObjectURL(file);
+      this.imageFile = file; this.isVideo = video; this.imageUrl = URL.createObjectURL(file);
     },
-    clearImage() { if (this.imageUrl) URL.revokeObjectURL(this.imageUrl); this.imageFile = null; this.imageUrl = null; },
+    clearImage() { if (this.imageUrl) URL.revokeObjectURL(this.imageUrl); this.imageFile = null; this.imageUrl = null; this.isVideo = false; },
+    mediaSize() { return this.imageFile ? (this.imageFile.size / 1048576).toFixed(1) + ' MB' : ''; },
 
     // ---------------- preview helpers
     firstVars() { return this.preview?.sample_valid?.[0]?.vars || { name: 'Ali' }; },
@@ -187,7 +190,14 @@ function portal() {
     async sendTest() {
       this.testing = true;
       try {
-        const r = await api('/api/test-message', jsonOpts('POST', { phone: this.testPhone, message: this.renderPreview() || 'Test message ✅' }));
+        let r;
+        if (this.imageFile) {
+          const fd = new FormData();
+          fd.append('phone', this.testPhone); fd.append('message', this.renderPreview()); fd.append('image', this.imageFile);
+          r = await api('/api/test-media', { method: 'POST', body: fd });
+        } else {
+          r = await api('/api/test-message', jsonOpts('POST', { phone: this.testPhone, message: this.renderPreview() || 'Test message ✅' }));
+        }
         this.toast(`Test sent to ${r.phone} ✅`);
       } catch (e) { this.toast(e.message, 'error'); }
       this.testing = false;

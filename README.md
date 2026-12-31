@@ -1,13 +1,13 @@
 # WA Bulk Portal — v1.4
 
-A small, production-style web portal for sending WhatsApp messages (text + optional image) to a list of numbers from a CSV/Excel file, using **[WasenderAPI](https://wasenderapi.com/api-docs)**. It runs on your own PC like a desktop app (opens in the browser) or on a server.
+A small, production-style web portal for sending WhatsApp messages (text + optional image or video) to a list of numbers from a CSV/Excel file, using **[WasenderAPI](https://wasenderapi.com/api-docs)**. It runs on your own PC like a desktop app (opens in the browser) or on a server.
 
 ## Features (v1)
 - **Upload CSV / Excel** (.csv, .xlsx, .xls), drag and drop
 - **Finds the phone column automatically** (you can change it), cleans numbers to international format
   (`03001234567`, `0300-1234567`, `923001234567`, `0092…` → `+923001234567`), removes duplicates, lists invalid rows
 - **Personalised messages** with `{name}`, `{City}` or any column from the file, and WhatsApp formatting (`*bold*`, `_italic_`)
-- **Image attachment** (JPG/PNG, max 5 MB). It is uploaded once to WasenderAPI and re-uploaded automatically after 20 h, because their media links expire after 24 h
+- **Image or video attachment** (JPG/PNG max 5 MB, MP4/3GP max 50 MB), sent with the text as its caption. It is uploaded once to WasenderAPI and re-uploaded automatically after 20 h, because their media links expire after 24 h
 - **Live WhatsApp-style preview** and a **test message** to your own number
 - **Safe background sending**: one message at a time, a random delay between messages, a longer break after every batch, a daily limit, automatic handling of WasenderAPI `429 retry_after`, and retries with backoff on network errors
 - **Live report**: Sent / Failed / Pending counts, a progress bar, a per-number status table with search and filter, and the error reason for each failed number
@@ -86,8 +86,8 @@ frontend/                  Tailwind source (rebuild only if you change the UI cl
 ```
 
 ## WasenderAPI endpoints used
-- `POST /api/send-message` — `{ "to": "+92…", "text": "…", "imageUrl": "…" }`
-- `POST /api/upload` — base64 image → `publicUrl` (valid for 24 h)
+- `POST /api/send-message` — `{ "to": "+92…", "text": "…", "imageUrl": "…" }` (or `"videoUrl"`)
+- `POST /api/upload` — base64 image or raw video file → `publicUrl` (valid for 24 h)
 - `GET /api/status` — session connection status
 
 All three use the header `Authorization: Bearer <session API key>`.
@@ -113,6 +113,8 @@ No tool can promise that WhatsApp will never restrict a number. WasenderAPI conn
 - If you put the portal on a server: set `PORTAL_PASSWORD` and `SECRET_KEY`, and use HTTPS (Nginx/Caddy).
 
 ## Changelog
+- **1.5** Campaigns: video attachment (MP4/3GP, max 50 MB) with the text as caption; "Send test" also sends the image / video; the media
+  link is refreshed during campaigns longer than 20 h
 - **1.4.1** Study Planner: 🔁 buttons send today's failed plans / reminders again; an unpaid WasenderAPI subscription now stops the
   run and keeps the messages pending instead of marking every student failed
 - **1.4** Study Planner: daily Important Note / Promotion, message to chosen students (saved / not-saved filter), subject-wise bulk

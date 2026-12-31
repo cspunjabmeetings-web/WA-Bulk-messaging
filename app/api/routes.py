@@ -19,13 +19,14 @@ from app.models import BlockedNumber, Campaign, CampaignStatus, Recipient, Recip
 from app.services import blocklist, settings_store
 from app.services.campaign_runner import runner
 from app.services.contacts import ContactFileError, ParsedContacts, normalize_phone, parse_contacts, render_message
-from app.services.wasender import WasenderError, make_client
+from app.services.wasender import VIDEO_MIME, WasenderError, is_video, make_client
 
 router = APIRouter(prefix="/api")
 
 ALLOWED_CONTACT_EXT = {".csv", ".xlsx", ".xls", ".txt"}
 ALLOWED_IMAGE_EXT = {".jpg", ".jpeg", ".png"}
 MAX_IMAGE_MB = 5  # WasenderAPI image limit for send-message
+MAX_VIDEO_MB = 50  # WasenderAPI video limit
 
 
 # ------------------------------------------------------------------ helpers
@@ -44,6 +45,21 @@ async def _save_upload(file: UploadFile, allowed: set[str], max_mb: int) -> Path
                 raise HTTPException(413, f"File is larger than {max_mb} MB.")
             out.write(chunk)
     return dest
+
+
+async def _save_media(file: UploadFile) -> Path:
+    """Save a campaign attachment: image (5 MB) or MP4 / 3GP video (50 MB)."""
+    video = is_video(file.filename)
+    path = await _save_upload(file, ALLOWED_IMAGE_EXT | set(VIDEO_MIME), MAX_VIDEO_MB if video else MAX_IMAGE_MB)
+    if video:
+        with path.open("rb") as f:
+            head = f.read(12)
+        # MP4 / 3GP files start with an "ftyp" box; brand "qt  " is an iPhone MOV that was only renamed
+        if head[4:8] != b"ftyp" or head[8:12] == b"qt  ":
+            path.unlink(missing_ok=True)
+            raise HTTPException(422, "Ye asal MP4 / 3GP video nahi (shayad MOV ka naam badla gaya hai). "
+                                     "Pehle MP4 mein convert karein.")
+    return path
 
 
 def _upload_path(upload_id: str) -> Path:
@@ -93,7 +109,7 @@ def _campaign_dict(db: Session, c: Campaign) -> dict:
     done = stats["sent"] + stats["failed"] + stats["skipped"]
     return {
         "id": c.id, "name": c.name, "message": c.message, "status": c.status,
-        "has_image": bool(c.image_path), "source_filename": c.source_filename,
+        "has_image": bool(c.image_path) and not is_video(c.image_path), "has_video": is_video(c.image_path), "source_filename": c.source_filename,
         "total": c.total, "stats": stats,
         "progress": round(100 * done / c.total, 1) if c.total else 0,
         "last_error": c.last_error, "is_active": runner.is_running(c.id),
@@ -173,6 +189,27 @@ async def send_test_message(body: TestMessageIn, db: Session = Depends(get_db)):
         raise HTTPException(exc.status_code if exc.status_code and exc.status_code < 600 else 502, exc.message)
 
 
+@router.post("/test-media")
+async def send_test_media(phone: str = Form(...), message: str = Form("", max_length=4096),
+                          image: UploadFile = File(...), db: Session = Depends(get_db)):
+    """Send the campaign's image / video (with its caption) to one number before the real run."""
+    number = normalize_phone(phone, settings.default_country)
+    if not number:
+        raise HTTPException(400, "Invalid phone number")
+    cfg = settings_store.load(db)
+    path = await _save_media(image)
+    try:
+        async with make_client(cfg.api_key) as client:
+            url = await client.upload_media(path)
+            res = await client.send_message(number, text=message.strip() or None,
+                                            **{"video_url" if is_video(path) else "image_url": url})
+        return {"ok": True, "phone": number, "message_id": res.message_id}
+    except WasenderError as exc:
+        raise HTTPException(exc.status_code if exc.status_code and 400 <= exc.status_code < 600 else 502, exc.message)
+    finally:
+        path.unlink(missing_ok=True)
+
+
 # ------------------------------------------------------------------ contacts
 @router.post("/contacts/preview")
 async def preview_contacts(file: UploadFile = File(...), phone_column: str | None = Form(None),
@@ -211,7 +248,7 @@ async def create_campaign(
     message = message.strip()
     has_image = image is not None and bool(image.filename)
     if not message and not has_image:
-        raise HTTPException(422, "Write a message or attach an image.")
+        raise HTTPException(422, "Write a message or attach an image / video.")
     if len(message) > 4096:
         raise HTTPException(422, "Message is too long (max 4096 characters).")
 
@@ -225,7 +262,7 @@ async def create_campaign(
 
     image_path = None
     if has_image:
-        image_path = str(await _save_upload(image, ALLOWED_IMAGE_EXT, MAX_IMAGE_MB))
+        image_path = str(await _save_media(image))   # image or video
 
     c = Campaign(name=name.strip(), message=message, image_path=image_path,
                  source_filename=filename, total=len(parsed.valid))
